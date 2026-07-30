@@ -16,6 +16,8 @@ export interface HostDigestData {
 
 const CHECK_EVERY_MS = 30_000;
 const SMS_MAX_CHARS = 160;
+const TRANSIENT_RETRY_BASE_MS = 30_000;
+const TRANSIENT_RETRY_MAX_MS = 15 * 60_000;
 
 /** Digest diario y heartbeat con snapshot persistente y partes sin truncado. */
 export class DigestScheduler {
@@ -48,6 +50,8 @@ export class DigestScheduler {
     const day = localDay(now);
     let pending = this.state.getPendingDigest();
     if (!pending && (now.getHours() < this.hour || this.state.data.lastDigestDate === day)) return;
+    if (pending?.blockedReason) return;
+    if (pending?.nextRetryAt && new Date(pending.nextRetryAt).getTime() > now.getTime()) return;
 
     this.inFlight = true;
     try {
@@ -55,6 +59,7 @@ export class DigestScheduler {
         const hostData = this.hostDataProvider ? await this.safeHostData() : undefined;
         pending = this.state.beginDigest(day, this.composeParts(hostData));
       }
+      let rejectedPart: { id: string; reason: string; retryable: boolean; retryAfterMs?: number } | undefined;
       for (const part of pending.parts) {
         if (pending.deliveredPartIds.includes(part.id)) continue;
         const result = await this.gateway.send({
@@ -66,7 +71,28 @@ export class DigestScheduler {
           this.state.markDigestPartDelivered(part.id);
           this.log.info({ id: part.id, message: part.message, outcome: result.outcome }, 'digest aceptado');
         } else {
-          this.log.error({ id: part.id }, 'no se pudo enviar parte del digest; se reintentará');
+          rejectedPart = {
+            id: part.id,
+            reason: result.reason ?? 'rejected',
+            retryable: result.retryable !== false,
+            retryAfterMs: result.retryAfterMs,
+          };
+          break;
+        }
+      }
+      if (rejectedPart) {
+        if (!rejectedPart.retryable) {
+          this.state.blockPendingDigest(rejectedPart.reason);
+          this.log.error({ id: rejectedPart.id, reason: rejectedPart.reason }, 'digest bloqueado por rechazo no recuperable');
+        } else {
+          const delayMs = rejectedPart.retryAfterMs
+            ?? transientRetryDelay(this.state.getPendingDigest()?.retryCount ?? 0);
+          this.state.deferPendingDigest(delayMs, rejectedPart.reason, now);
+          this.log.error({
+            id: rejectedPart.id,
+            reason: rejectedPart.reason,
+            retryAfterMs: delayMs,
+          }, 'digest diferido tras rechazo recuperable');
         }
       }
       const updated = this.state.getPendingDigest();
@@ -106,6 +132,10 @@ export class DigestScheduler {
       return { activeIncidents: this.state.activeIncidentCount(), egressUnavailable: true };
     }
   }
+}
+
+function transientRetryDelay(retryCount: number): number {
+  return Math.min(TRANSIENT_RETRY_BASE_MS * 2 ** retryCount, TRANSIENT_RETRY_MAX_MS);
 }
 
 function coreTokens(stats: DayStats, health?: HealthRegistry): string[] {

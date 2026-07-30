@@ -16,6 +16,8 @@ export interface GatewaySendResult {
   outcome: GatewaySendOutcome;
   status?: number;
   reason?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
 }
 
 interface Logger {
@@ -28,6 +30,7 @@ type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 const RETRY_DELAYS_MS = [0, 2_000, 8_000];
 const MAX_RETRY_AFTER_MS = 5 * 60_000;
+const MAX_DEFERRED_RETRY_AFTER_MS = 60 * 60_000;
 
 export class GatewayClient {
   private controller = new AbortController();
@@ -79,8 +82,12 @@ export class GatewayClient {
           return { outcome: 'accepted', status: res.status };
         }
         if (res.status >= 400 && res.status < 500) {
-          this.log.error({ status: res.status, body: await res.text() }, 'gateway rechazó la notificación');
-          return { outcome: 'rejected', status: res.status, reason: 'client_error' };
+          const body = await responseJson(res);
+          const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), MAX_DEFERRED_RETRY_AFTER_MS);
+          const retryable = body?.retryable === true;
+          const reason = responseReason(body) ?? 'client_error';
+          this.log.error({ status: res.status, reason, retryable, retryAfterMs }, 'gateway rechazó la notificación');
+          return { outcome: 'rejected', status: res.status, reason, retryable, retryAfterMs: retryAfterMs ?? undefined };
         }
         const retryAfterMs = res.status === 503 ? parseRetryAfterMs(res.headers.get('retry-after')) : null;
         nextDelayMs = retryAfterMs ?? RETRY_DELAYS_MS[attempt + 1] ?? 0;
@@ -94,7 +101,7 @@ export class GatewayClient {
       }
     }
     this.log.error({}, 'notificación descartada tras reintentos');
-    return { outcome: 'rejected', reason: 'retries_exhausted' };
+    return { outcome: 'rejected', reason: 'retries_exhausted', retryable: true };
   }
 }
 
@@ -106,13 +113,19 @@ async function responseJson(response: Response): Promise<Record<string, unknown>
   }
 }
 
-function parseRetryAfterMs(value: string | null): number | null {
+function responseReason(body: Record<string, unknown> | null): string | null {
+  if (typeof body?.reason === 'string') return body.reason;
+  if (Array.isArray(body?.reasons) && typeof body.reasons[0] === 'string') return body.reasons[0];
+  return null;
+}
+
+function parseRetryAfterMs(value: string | null, maxMs = MAX_RETRY_AFTER_MS): number | null {
   if (!value) return null;
   const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, maxMs);
   const dateMs = Date.parse(value);
   if (Number.isNaN(dateMs)) return null;
-  return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_AFTER_MS);
+  return Math.min(Math.max(0, dateMs - Date.now()), maxMs);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

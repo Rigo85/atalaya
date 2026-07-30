@@ -146,10 +146,48 @@ describe('DigestScheduler', () => {
     expect(state.getPendingDigest()).not.toBeNull();
     expect(state.data.history).toHaveLength(0);
     state.incrInfo('evento-posterior');
+    now.setSeconds(now.getSeconds() + 30);
     await digest.tick();
     expect(state.getPendingDigest()).toBeNull();
     expect(state.data.history).toHaveLength(1);
     expect(state.data.today.info['evento-posterior']).toBe(1);
     expect(seen.some((message) => message.includes('evento-muy-largo-17'))).toBe(true);
+  });
+
+  it('difiere el digest completo ante rate limit y no vuelve a saturar la API key', async () => {
+    const now = new Date('2026-07-12T21:02:00');
+    const state = tempState();
+    const fetchFn = vi.fn(async () => new Response(
+      '{"status":"suppressed","reasons":["rate_limit:api_key"],"retryable":true}',
+      { status: 429, headers: { 'retry-after': '3600' } },
+    )) as typeof fetch;
+    const gateway = new GatewayClient(
+      { url: 'http://gw.test', apiKey: 'k', recipients: ['+15555550100'] }, silentLog, fetchFn,
+    );
+    const digest = new DigestScheduler(gateway, state, 21, silentLog, () => now);
+
+    await digest.tick();
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(state.getPendingDigest()).toMatchObject({ retryCount: 1, blockedReason: null });
+    expect(state.getPendingDigest()?.nextRetryAt).toBe('2026-07-12T22:02:00.000Z');
+
+    now.setMinutes(now.getMinutes() + 59);
+    await digest.tick();
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it('bloquea el digest ante un rechazo no recuperable sin perderlo ni repetirlo', async () => {
+    const now = new Date('2026-07-12T21:02:00');
+    const state = tempState();
+    const fetchFn = vi.fn(async () => new Response('{"error":"credencial inválida"}', { status: 401 })) as typeof fetch;
+    const gateway = new GatewayClient(
+      { url: 'http://gw.test', apiKey: 'k', recipients: ['+15555550100'] }, silentLog, fetchFn,
+    );
+    const digest = new DigestScheduler(gateway, state, 21, silentLog, () => now);
+
+    await digest.tick();
+    await digest.tick();
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(state.getPendingDigest()).toMatchObject({ blockedReason: 'client_error' });
   });
 });

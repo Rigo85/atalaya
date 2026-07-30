@@ -33,6 +33,9 @@ interface PendingDigest {
   stats: DayStats;
   parts: DigestPart[];
   deliveredPartIds: string[];
+  nextRetryAt: string | null;
+  retryCount: number;
+  blockedReason: string | null;
 }
 
 interface SmartBaseline {
@@ -113,7 +116,9 @@ export class StateStore {
   beginDigest(day: string, parts: DigestPart[]): PendingDigest {
     if (this.data.pendingDigest) return this.data.pendingDigest;
     const stats = this.data.today;
-    this.data.pendingDigest = { day, stats, parts, deliveredPartIds: [] };
+    this.data.pendingDigest = {
+      day, stats, parts, deliveredPartIds: [], nextRetryAt: null, retryCount: 0, blockedReason: null,
+    };
     this.data.today = emptyDay();
     this.persist();
     return this.data.pendingDigest;
@@ -123,6 +128,23 @@ export class StateStore {
     const pending = this.data.pendingDigest;
     if (!pending || pending.deliveredPartIds.includes(id)) return;
     pending.deliveredPartIds.push(id);
+    this.persist();
+  }
+
+  deferPendingDigest(delayMs: number, reason: string, now = new Date()): void {
+    const pending = this.data.pendingDigest;
+    if (!pending) return;
+    pending.retryCount++;
+    pending.blockedReason = null;
+    pending.nextRetryAt = new Date(now.getTime() + Math.max(0, delayMs)).toISOString();
+    this.persist();
+  }
+
+  blockPendingDigest(reason: string): void {
+    const pending = this.data.pendingDigest;
+    if (!pending) return;
+    pending.nextRetryAt = null;
+    pending.blockedReason = reason;
     this.persist();
   }
 
@@ -315,5 +337,9 @@ function normalizePendingDigest(raw: unknown): PendingDigest | null {
     parts,
     deliveredPartIds: Array.isArray(v.deliveredPartIds)
       ? v.deliveredPartIds.filter((id): id is string => typeof id === 'string') : [],
+    nextRetryAt: typeof v.nextRetryAt === 'string' ? v.nextRetryAt : null,
+    retryCount: typeof v.retryCount === 'number' && Number.isInteger(v.retryCount) && v.retryCount >= 0
+      ? v.retryCount : 0,
+    blockedReason: typeof v.blockedReason === 'string' ? v.blockedReason : null,
   };
 }

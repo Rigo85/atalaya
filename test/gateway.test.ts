@@ -28,10 +28,15 @@ describe('GatewayClient', () => {
     expect(log.error).toHaveBeenCalledOnce();
   });
 
-  it('429 se registra y no se reintenta', async () => {
-    const fetchFn = vi.fn(async () => new Response('{"status":"suppressed"}', { status: 429 }));
+  it('429 recuperable se registra, no se reintenta en línea y conserva Retry-After', async () => {
+    const fetchFn = vi.fn(async () => new Response(
+      '{"status":"suppressed","reasons":["rate_limit:api_key"],"retryable":true}',
+      { status: 429, headers: { 'retry-after': '3600' } },
+    ));
     const client = new GatewayClient(cfg, logger(), fetchFn as typeof fetch);
-    expect((await client.send(opts)).outcome).toBe('rejected');
+    await expect(client.send(opts)).resolves.toMatchObject({
+      outcome: 'rejected', reason: 'rate_limit:api_key', retryable: true, retryAfterMs: 3_600_000,
+    });
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
