@@ -3,6 +3,7 @@ import type { Dispatcher } from '../dispatcher.js';
 import type { HealthRegistry } from '../health.js';
 import type { IncidentManager, MonitorMode } from '../incidents.js';
 import type { StateStore } from '../state.js';
+import { downloadAge } from '../bursts.js';
 
 interface Logger {
   info: (obj: object, msg: string) => void;
@@ -123,8 +124,10 @@ export class QbittorrentMonitor {
         complete: isComplete(patch, previous),
       };
       if (!initial && !previous) this.state.incrInfo('qbit.download-new');
-      if (!initial && previous && !previous.complete && current.complete) {
-        if (this.mode==='dry-run') this.state.incrInfo('qbit.download-complete');
+      if (!initial && !previous?.complete && current.complete) {
+        const age=downloadAge(patch.completion_on);
+        if (age!=='recent') this.state.incrInfo(age==='historical'?'qbit.download-complete-historical':'qbit.completion-time-invalid');
+        else if (this.mode==='dry-run') this.state.incrInfo('qbit.download-complete');
         else await this.dispatcher.emit({
           level: 'event',
           tag: 'qbit.download-complete',

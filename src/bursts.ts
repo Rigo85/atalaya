@@ -16,6 +16,11 @@ export const defaultWindows: BurstWindows = { restartMs:30_000, downloadMs:120_0
 interface Group { id:string; family:BurstFamily; deadline:number }
 interface Entry {resource:string; label:string; n:number}
 const hour = 3_600_000;
+export function downloadAge(seconds: unknown, now = Date.now()): 'recent' | 'historical' | 'invalid' {
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds <= 0 ||
+      !Number.isSafeInteger(seconds * 1000) || seconds * 1000 > now) return 'invalid';
+  return now - seconds * 1000 < hour ? 'recent' : 'historical';
+}
 const printable = (s:string) => Array.from(s.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu,' ').trim()).slice(0,160).join('') || '(sin etiqueta)';
 
 export function groupFamily(tag:string, level:string): BurstFamily | undefined {
@@ -30,15 +35,23 @@ export class BurstStore {
     if (!member.resource || !member.label.trim()) throw Error('miembro de lote sin identidad');
     const width=family==='qbit.download-complete'?windows.downloadMs:windows.restartMs;
     if (!Number.isSafeInteger(width) || width<1000 || width>120_000) throw Error('ventana de lote inválida');
-    const key=member.eventId ? createHash('sha256').update(JSON.stringify([family,member.resource,member.eventId])).digest('hex') : null;
+    const legacyKey=member.eventId ? createHash('sha256').update(JSON.stringify([family,member.resource,member.eventId])).digest('hex') : null;
+    const download=family==='qbit.download-complete', seconds=Number(member.eventId);
+    if(download && downloadAge(seconds,now)!=='recent') return false;
+    // Keep the observed time in seen. The new key also preserves the source time across restarts.
+    const key=download ? JSON.stringify([seconds,legacyKey]) : legacyKey;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (key && this.db.prepare('SELECT 1 FROM burst_members WHERE event_key=? UNION ALL SELECT 1 FROM burst_seen WHERE event_key=? LIMIT 1').get(key,key)) {
+      if (key && this.db.prepare('SELECT 1 FROM burst_members WHERE event_key IN (?,?) UNION ALL SELECT 1 FROM burst_seen WHERE event_key IN (?,?) LIMIT 1').get(key,legacyKey,key,legacyKey)) {
         this.db.exec('COMMIT'); return false;
       }
       const old=this.db.prepare("SELECT id FROM burst_groups WHERE family=? AND state='open' AND started<=? AND deadline>? ORDER BY started DESC LIMIT 1").get(family,now,now);
       const id=old ? String(old.id) : randomUUID();
-      if (!old) this.db.prepare('INSERT INTO burst_groups(id,family,started,deadline) VALUES(?,?,?,?)').run(id,family,now,now+width);
+      // Close early if holding for the entire batching interval would use up the last minute.
+      const expiry=seconds*1000+hour;
+      const deadline=download ? Math.min(now+width,expiry-1,Math.max(now+1000,expiry-60_000)) : now+width;
+      if (!old) this.db.prepare('INSERT INTO burst_groups(id,family,started,deadline) VALUES(?,?,?,?)').run(id,family,now,deadline);
+      else if(download) this.db.prepare('UPDATE burst_groups SET deadline=min(deadline,?) WHERE id=?').run(deadline,id);
       this.db.prepare('INSERT INTO burst_members(group_id,resource,label,seen,event_key) VALUES(?,?,?,?,?)')
         .run(id,member.resource,printable(member.label),now,key);
       this.db.exec('COMMIT'); return true;
@@ -85,8 +98,18 @@ export class BurstStore {
       const changed=this.db.prepare("UPDATE burst_groups SET state=? WHERE id=? AND state='open' AND deadline<=?")
         .run(now>=group.deadline+hour?'expired':'sealed',group.id,now);
       if (!changed.changes || now>=group.deadline+hour) { this.db.exec('COMMIT'); return; }
-      const entries=this.db.prepare('SELECT resource,min(label) label,count(*) n FROM burst_members WHERE group_id=? GROUP BY resource ORDER BY min(id)')
-        .all(group.id) as unknown as Entry[];
+      const download=group.family==='qbit.download-complete';
+      const entries=(download ? this.db.prepare(`WITH timed AS (
+        SELECT *,CASE WHEN json_valid(event_key) THEN json_extract(event_key,'$[0]') END seconds
+        FROM burst_members WHERE group_id=?)
+        SELECT resource,min(label) label,count(*) n,min(seconds)*1000 oldest FROM timed
+        WHERE typeof(seconds)='integer' AND seconds*1000>? AND seconds*1000<=?
+        GROUP BY resource ORDER BY min(id)`).all(group.id,now-hour,now)
+        : this.db.prepare('SELECT resource,min(label) label,count(*) n FROM burst_members WHERE group_id=? GROUP BY resource ORDER BY min(id)').all(group.id)) as unknown as (Entry & {oldest?:number})[];
+      if(!entries.length){
+        this.db.prepare("UPDATE burst_groups SET state='expired' WHERE id=?").run(group.id);
+        this.db.exec('COMMIT');return;
+      }
       const set=this.db.prepare('INSERT INTO burst_end_states VALUES(?,?,?)');
       if(group.family!=='qbit.download-complete') for(const e of entries)set.run(group.id,e.resource,end.get(e.resource)??'unknown');
       const [service,rule,kind]=rules[group.family], count=entries.reduce((n,e)=>n+e.n,0);
@@ -104,6 +127,7 @@ export class BurstStore {
           }).join('; ');
       }
       const t=transition(rule,kind,Array.from(message).slice(0,3950).join(''),new Date(group.deadline),group.id);
+      if(download) t.valid_until=new Date(entries.reduce((v,e)=>Math.min(v,e.oldest!),Infinity)+hour).toISOString();
       stage(t); // Misma transacción SQLite: nunca sellar sin crear también la transición estable.
       this.db.exec('COMMIT');return t;
     } catch(err){this.db.exec('ROLLBACK');throw err;}

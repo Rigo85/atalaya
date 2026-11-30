@@ -31,7 +31,7 @@ it('ventana fija y frontera exacta, tres familias independientes y estado descon
   h.gw.recordBurst('pm2.restart',m(1),base+29999);
   h.gw.recordBurst('pm2.restart',m(17),base+30000);
   h.gw.recordBurst('docker.restart',m(0),base+1);
-  h.gw.recordBurst('qbit.download-complete',m(0),base+2);
+  h.gw.recordBurst('qbit.download-complete',{...m(0),eventId:String(Math.floor(base/1000))},base+2);
   expect(h.journal.bursts.due(base+29999)).toHaveLength(0);
   await h.gw.flushBursts(async f=>{if(f==='docker.restart')throw Error();return new Map([['id2','down'],['id0','partial'],['id1','running']]);},
     undefined,()=>base+30001);
@@ -45,11 +45,11 @@ it('ventana fija y frontera exacta, tres familias independientes y estado descon
 
 it('deduplica el completado repetido incluso tras reiniciar, pero admite una nueva finalización del mismo recurso',async()=>{
   const h=setup(), base=Date.now(),fam='qbit.download-complete';
-  const member={resource:'hash',label:'nombre de descarga',eventId:'1'};
+  const member={resource:'hash',label:'nombre de descarga',eventId:String(Math.floor(base/1000))};
   expect(h.gw.recordBurst(fam,member,base)).toBe(true);
   const restarted=setup(h.file);
   expect(restarted.gw.recordBurst(fam,member,base+130000)).toBe(false);
-  expect(restarted.gw.recordBurst(fam,{...member,eventId:'2'},base+130000)).toBe(true);
+  expect(restarted.gw.recordBurst(fam,{...member,eventId:String(Math.floor(base/1000)+100)},base+130000)).toBe(true);
   await restarted.gw.flushBursts(undefined,undefined,()=>base+250001);
   expect(restarted.sent).toHaveLength(2);
   expect(restarted.sent[0]?.episode_id).not.toBe(restarted.sent[1]?.episode_id);
@@ -74,10 +74,37 @@ it('mantiene cada miembro, sella lote y bandeja atómicamente; recupera solo res
   db.close();
 });
 
+it('tras una pausa conserva miembros pero solo anuncia completados con menos de una hora real',()=>{
+  const h=setup(),at=Math.floor(Date.now()/1000)*1000, f='qbit.download-complete';
+  const m=(label:string,age:number)=>({resource:label,label,eventId:String((at-age)/1000)});
+  expect(h.gw.recordBurst(f,m('pasado',3600000),at)).toBe(false);
+  expect(h.gw.recordBurst(f,m('futuro',-1000),at)).toBe(false);
+  h.gw.recordBurst(f,m('reciente',20000),at);
+  h.gw.recordBurst(f,m('al-limite',3590000),at);
+  const [group]=h.journal.bursts.due(at+1000);
+  expect(group).toBeDefined();
+  const restarted=new TransitionJournal(h.file), t=restarted.bursts.seal(group!,new Map(),at+12000,x=>restarted.stage(x))!;
+  expect(t.message).toContain('reciente');expect(t.message).not.toContain('al-limite');
+  expect(Date.parse(t.valid_until)).toBe(at-20000+3600000);
+  expect(restarted.pending(Date.parse(t.valid_until))).toEqual([]);
+  const db=new DatabaseSync(h.file);expect(db.prepare('SELECT count(*) n FROM burst_members').get()?.n).toBe(2);db.close();
+});
+
+it('no reintenta un lote sellado legado sin fecha original y conserva su detalle',()=>{
+  const h=setup(),at=Math.floor(Date.now()/1000)*1000;
+  h.gw.recordBurst('qbit.download-complete',{resource:'x',label:'muestra',eventId:String(at/1000)},at);
+  const [group]=h.journal.bursts.due(at+120000);
+  const t=h.journal.bursts.seal(group!,new Map(),at+120000,x=>h.journal.stage(x))!;
+  const d=new DatabaseSync(h.file);d.prepare('UPDATE burst_members SET event_key=?').run('a'.repeat(64));
+  expect(new TransitionJournal(h.file).pending(at+121000)).toEqual([]);
+  expect(d.prepare('SELECT withdrawn,terminal FROM alerts WHERE episode=?').get(t.episode_id)).toMatchObject({withdrawn:1,terminal:1});
+  expect(d.prepare('SELECT count(*) n FROM burst_members').get()?.n).toBe(1);d.close();
+});
+
 it('20 completadas, error, SMART, reproducción y recuperación: solo las completadas esperan',async()=>{
   const h=setup(),base=Date.now();
   for(let i=0;i<20;i++){
-    const member={resource:'h'+i,label:'descarga '+i,eventId:'1'};
+    const member={resource:'h'+i,label:'descarga '+i,eventId:String(Math.floor(base/1000))};
     expect(await h.dispatcher.emit({level:'event',tag:'qbit.download-complete',member})).toBe('recorded');
     expect(await h.dispatcher.emit({level:'event',tag:'qbit.download-complete',member})).toBe('deduplicated');
   }

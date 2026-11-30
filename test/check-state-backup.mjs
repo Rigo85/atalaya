@@ -28,7 +28,7 @@ try {
   journal.stage(ack);
   const route={channel:'telegram',target:'demo',part:1,attempts:1,state:'uncertain',reason:'submission_unconfirmed',acceptedAt:null};
   journal.finish(ack,{outcome:'rejected',retryable:false,receipt:{id:'12345678-1234-4123-8123-123456789abc',routes:[route]}});
-  journal.bursts.add('qbit.download-complete',{resource:'x',label:'x',eventId:'1'},now,windows);
+  journal.bursts.add('qbit.download-complete',{resource:'x',label:'x',eventId:String(Math.floor(now/1000))},now,windows);
   const out = join(root,'hourly'), archive = join(out,cli('backup',path,out).split(' ')[1]);
   assert.match(cli('verify',archive),/verified full schema 5/);
   const restored = join(root,'restored');
@@ -42,7 +42,7 @@ try {
   const rj = new TransitionJournal(rp+'.v2.sqlite');
   assert.deepEqual(rj.pending(now),[saved]);
   assert.deepEqual(rj.receipts.due(now+86400000).map(t=>[t.item.episode_id,t.routes]),[[ack.episode_id,[route]]]);
-  assert.equal(rj.bursts.add('qbit.download-complete',{resource:'x',label:'x',eventId:'1'},now,windows),false);
+  assert.equal(rj.bursts.add('qbit.download-complete',{resource:'x',label:'x',eventId:String(Math.floor(now/1000))},now,windows),false);
   assert.equal(rj.bursts.due(now+2000).length,1);
   console.log('OK: restore full schema 5; catalog audit and replay, JSON, Docker policy, pending transition, uncertain receipt, open group; no providers');
 } finally { rmSync(root,{recursive:true,force:true}); }

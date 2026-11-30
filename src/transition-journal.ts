@@ -68,6 +68,12 @@ export class TransitionJournal {
   }
 
   pending(now = Date.now()): Transition[] {
+    // A sealed legacy download batch has no recoverable completion timestamp. Keep it for audit only.
+    this.db.prepare(`UPDATE alerts SET withdrawn=1,terminal=1,result=? WHERE terminal=0 AND withdrawn=0 AND
+      EXISTS(SELECT 1 FROM burst_groups g WHERE g.id=alerts.episode AND g.family='qbit.download-complete'
+        AND g.state='sealed' AND NOT EXISTS(SELECT 1 FROM burst_members m WHERE m.group_id=g.id
+          AND CASE WHEN json_valid(m.event_key) THEN json_type(m.event_key)='array' ELSE 0 END))`)
+      .run(JSON.stringify({ outcome:'rejected', reason:'unverified_completion_time', retryable:false }));
     this.db.prepare("UPDATE alerts SET terminal=1,result=? WHERE terminal=0 AND withdrawn=0 AND expires<=?")
       .run(JSON.stringify({ outcome: 'rejected', reason: 'expired', retryable: false }), now);
     return this.db.prepare(`SELECT payload FROM alerts WHERE terminal=0 AND withdrawn=0 AND

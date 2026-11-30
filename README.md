@@ -54,7 +54,10 @@ con `live` notifican segun su regla.
 - **Gluetun** comprueba el estado real del VPN mediante un rol API de lectura y cuenta
   cambios de salida en el digest, sin exponer la IP.
 - **qBittorrent** usa su feed incremental: baseline inicial sin eventos retroactivos,
-  altas en digest, finalizaciones como actividad Telegram y errores como advertencia.
+  altas en digest, finalizaciones agrupadas en Telegram y errores como advertencia.
+  Tras una interrupción, `completion_on` decide la antigüedad: con menos de una hora
+  puede avisar; a partir de una hora solo suma al digest. La primera instalación
+  no anuncia el catálogo existente. Reanudar el monitor o la cola no renueva el plazo.
 - **Jellyfin** separa disponibilidad de la API pública y permiso de lectura de sesiones.
   En `live`, conexiones y cambios de reproducción observados son actividad inmediata y también se resumen en el digest. La ubicación
   aproximada se resuelve contra GeoLite2 City local, nunca mediante un tercero. Cuando
@@ -150,7 +153,7 @@ En este modo el ZIP, la instantánea de trabajo y la verificación se escriben e
 |---|---|---|
 | PM2 | Señales explícitas de reinicio o recarga; las réplicas pertenecen al servicio de su namespace. | `RESTART_BATCH_MS`, por defecto 30 s |
 | Docker | Reinicio de un servicio esperado, o arranque observado tras una salida con error dentro de la gracia. | `RESTART_BATCH_MS`, por defecto 30 s |
-| qBittorrent | Descargas observadas pasando de incompletas a finalizadas después del baseline. En `dry-run` solo se cuenta la actividad. | `DOWNLOAD_BATCH_MS`, por defecto 120 s |
+| qBittorrent | Finalizaciones recientes después del baseline, incluidas las descubiertas al volver. En `dry-run` solo se cuentan. El lote puede cerrarse antes si alguna está por vencer. | `DOWNLOAD_BATCH_MS`, por defecto 120 s |
 
 Las ventanas son fijas y configurables entre 1 y 120 s. Solo se agrupa dentro de la misma familia: coincidencia temporal no demuestra que Docker y PM2 se hayan reiniciado por la misma causa. Un crítico, su recuperación y la reproducción de Jellyfin/Navidrome no esperan a que cierre un grupo. Un error de descarga no se cuenta como una descarga finalizada.
 

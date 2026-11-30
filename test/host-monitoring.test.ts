@@ -259,12 +259,28 @@ describe('GluetunMonitor', () => {
 });
 
 describe('QbittorrentMonitor', () => {
+  it('reconcilia la pausa: las antiguas solo se cuentan y una finalizada nueva reciente sale agrupada',async()=>{
+    const {dispatcher,incidents,sent,state,gateway}=setup();
+    const end=Math.floor(Date.now()/1000);let first=true;
+    const monitor=new QbittorrentMonitor({url:'http://fixture',username:'u',password:'x',intervalMs:60000},
+      dispatcher,incidents,state,new HealthRegistry(),silentLog,async url=>{
+        if(String(url).endsWith('/login'))return new Response('Ok.',{headers:{'set-cookie':'SID=test'}});
+        if(first){first=false;return Response.json({rid:1,full_update:true,torrents:{a:{name:'antigua',completion_on:0}}});}
+        return Response.json({rid:2,full_update:true,torrents:{a:{completion_on:end-2*86400},b:{name:'reciente',completion_on:end-600},c:{name:'sin fecha fiable',completion_on:end+7200}}});
+      });
+    await monitor.tick();await monitor.tick();await monitor.tick();
+    expect(state.data.today.info['qbit.download-complete-historical']).toBe(1);
+    expect(state.data.today.info['qbit.completion-time-invalid']).toBe(1);
+    await gateway.flushBursts(undefined,undefined,()=>Date.now()+130000);
+    expect(sent).toHaveLength(1);expect(sent[0]?.message).toContain('reciente');expect(sent[0]?.message).not.toContain('antigua');
+    expect(Date.parse(sent[0]!.valid_until)).toBe((end-600+3600)*1000);
+  });
   it('dry-run cuenta la finalización pero no genera un grupo enviable',async()=>{
     const {dispatcher,incidents,sent,state,gateway}=setup('dry-run');
     let rid=0;
     const fixture:typeof fetch=async url=>String(url).endsWith('/login')
       ? new Response('Ok.',{headers:{'set-cookie':'SID=test'}})
-      : Response.json({rid:++rid,full_update:rid===1,torrents:{a:{name:'demo',completion_on:rid===1?0:100}}});
+      : Response.json({rid:++rid,full_update:rid===1,torrents:{a:{name:'demo',completion_on:rid===1?0:Math.floor(Date.now()/1000)}}});
     const monitor=new QbittorrentMonitor({url:'http://fixture',username:'u',password:'x',intervalMs:60000},
       dispatcher,incidents,state,new HealthRegistry(),silentLog,fixture,'dry-run');
     await monitor.tick();await monitor.tick();await gateway.flushBursts(undefined,undefined,()=>Date.now()+130000);
@@ -287,7 +303,7 @@ describe('QbittorrentMonitor', () => {
       if (round === 2) return Response.json({
         rid: 2, full_update: false,
         torrents: {
-          a: { completion_on: 1 },
+          a: { completion_on: Math.floor(Date.now()/1000) },
           b: { name: 'documento privado', state: 'error', completion_on: 0 },
         },
       });

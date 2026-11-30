@@ -116,7 +116,7 @@ try {
   }
   const base=Date.now()-125_000, n=[16,3,20];
   for (const [index,family] of families.entries()) for (let i=0;i<n[index];i++) {
-    const m={resource:'fixture-'+i,label:'fixture-'+i,eventId:String(i)};
+    const m={resource:'fixture-'+i,label:'fixture-'+i,eventId:family==='qbit.download-complete'?String(Math.floor(base/1000)+i):String(i)};
     assert.equal(p.gateway.recordBurst(family,m,base+i*1000),true);
     if (family==='qbit.download-complete') assert.equal(p.gateway.recordBurst(family,m,base+30_000+i),false);
   }
