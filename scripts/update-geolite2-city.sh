@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-env_file=${ATALAYA_ENV_FILE:-/home/rigo/atalaya/.env}
-target_dir=${GEOIP_DIR:-/home/rigo/atalaya-geoip}
+env_file=${ATALAYA_ENV_FILE:-${HOME:?}/atalaya/.env}
+target_dir=${GEOIP_DIR:-${HOME:?}/atalaya-geoip}
 database_url=${MAXMIND_GEOIP_DATABASE_URL:-https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz}
 checksum_url=${MAXMIND_GEOIP_SHA256_URL:-https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz.sha256}
 

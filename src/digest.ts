@@ -1,6 +1,9 @@
 import type { GatewayClient } from './gateway.js';
+import { transition } from './transitions.js';
 import { localDay, type DayStats, type DigestPart, type StateStore } from './state.js';
 import type { HealthRegistry } from './health.js';
+import { COVERAGE_KEY, coverageReminder, readCoverage } from './adapters/jellyfin-coverage.js';
+import { katuReminder } from './adapters/katu-postgres.js';
 
 interface Logger {
   info: (obj: object, msg: string) => void;
@@ -15,7 +18,7 @@ export interface HostDigestData {
 }
 
 const CHECK_EVERY_MS = 30_000;
-const SMS_MAX_CHARS = 160;
+const DIGEST_MAX_CHARS = 4000;
 const TRANSIENT_RETRY_BASE_MS = 30_000;
 const TRANSIENT_RETRY_MAX_MS = 15 * 60_000;
 
@@ -49,7 +52,16 @@ export class DigestScheduler {
     const now = this.now();
     const day = localDay(now);
     let pending = this.state.getPendingDigest();
+    if (pending && pending.parts.some(p => !p.envelope || Date.parse(p.envelope.valid_until) <= +now)) {
+      this.state.archiveDigest(pending.parts.some(p => !p.envelope) ? 'legacy_not_replayed' : 'expired');
+      this.log.error({ day: pending.day }, 'digest histórico conservado sin envío');
+      pending = null;
+    }
     if (!pending && (now.getHours() < this.hour || this.state.data.lastDigestDate === day)) return;
+    if (pending?.blockedReason && isTransientAdmissionReason(pending.blockedReason)) {
+      this.state.resumePendingDigest();
+      pending = this.state.getPendingDigest();
+    }
     if (pending?.blockedReason) return;
     if (pending?.nextRetryAt && new Date(pending.nextRetryAt).getTime() > now.getTime()) return;
 
@@ -57,19 +69,17 @@ export class DigestScheduler {
     try {
       if (!pending) {
         const hostData = this.hostDataProvider ? await this.safeHostData() : undefined;
-        pending = this.state.beginDigest(day, this.composeParts(hostData));
+        pending = this.state.beginDigest(day, this.composeParts(hostData).map(part => ({
+          ...part, envelope: transition('atalaya.digest.activity', 'activity', part.message, now),
+        })));
       }
       let rejectedPart: { id: string; reason: string; retryable: boolean; retryAfterMs?: number } | undefined;
       for (const part of pending.parts) {
         if (pending.deliveredPartIds.includes(part.id)) continue;
-        const result = await this.gateway.send({
-          message: part.message,
-          priority: 'normal',
-          dedupKey: `atalaya:digest:${pending.day}:${part.id}`,
-        });
+        const result = await this.gateway.send(part.envelope!);
         if (result.outcome === 'accepted' || result.outcome === 'deduplicated') {
           this.state.markDigestPartDelivered(part.id);
-          this.log.info({ id: part.id, message: part.message, outcome: result.outcome }, 'digest aceptado');
+          this.log.info({ id: part.id, receipt: result.receipt?.id, outcome: result.outcome }, 'digest admitido');
         } else {
           rejectedPart = {
             id: part.id,
@@ -114,9 +124,24 @@ export class DigestScheduler {
     const now = this.now();
     const date = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}`;
     const core = coreTokens(stats, this.health);
+    if (this.health?.has('jellyfin-sessions')) {
+      const observation = readCoverage(this.state.getServiceBaseline(COVERAGE_KEY));
+      const reminder = observation ? coverageReminder(observation, now) : 'JELLYFIN: sin primera muestra de cobertura';
+      if (reminder) {
+        if (core[0] === 'sin novedades') core.shift();
+        core.push(reminder);
+      }
+    }
+    if (this.health?.has('katu-postgres')) {
+      const reminder = katuReminder(this.state, now);
+      if (reminder) {
+        if (core[0] === 'sin novedades') core.shift();
+        core.push(reminder);
+      }
+    }
     const hosts = hostTokens(hostData);
     const combined = render(`Atalaya ${date}:`, [...core, ...hosts]);
-    if (combined.length <= SMS_MAX_CHARS) return [{ id: 'main', message: combined }];
+    if (combined.length <= DIGEST_MAX_CHARS) return [{ id: 'main', message: combined }];
 
     return [
       ...pack(`Atalaya ${date}:`, core, 'core'),
@@ -136,6 +161,10 @@ export class DigestScheduler {
 
 function transientRetryDelay(retryCount: number): number {
   return Math.min(TRANSIENT_RETRY_BASE_MS * 2 ** retryCount, TRANSIENT_RETRY_MAX_MS);
+}
+
+function isTransientAdmissionReason(reason: string): boolean {
+  return reason.startsWith('rate_limit:') || reason.startsWith('queue_limit:');
 }
 
 function coreTokens(stats: DayStats, health?: HealthRegistry): string[] {
@@ -169,9 +198,9 @@ function pack(prefix: string, tokens: string[], idPrefix: string): DigestPart[] 
   if (!tokens.length) return [];
   const parts: DigestPart[] = [];
   let current: string[] = [];
-  for (const raw of tokens.flatMap((token) => splitLongToken(toAscii(token), SMS_MAX_CHARS - prefix.length - 2))) {
+  for (const raw of tokens.flatMap((token) => splitLongToken(toAscii(token), DIGEST_MAX_CHARS - prefix.length - 2))) {
     const candidate = render(prefix, [...current, raw]);
-    if (candidate.length <= SMS_MAX_CHARS) {
+    if (candidate.length <= DIGEST_MAX_CHARS) {
       current.push(raw);
       continue;
     }

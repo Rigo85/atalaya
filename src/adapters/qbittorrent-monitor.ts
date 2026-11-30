@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Dispatcher } from '../dispatcher.js';
 import type { HealthRegistry } from '../health.js';
-import type { IncidentManager } from '../incidents.js';
+import type { IncidentManager, MonitorMode } from '../incidents.js';
 import type { StateStore } from '../state.js';
 
 interface Logger {
@@ -50,12 +50,13 @@ export class QbittorrentMonitor {
     private health: HealthRegistry,
     private log: Logger,
     private fetchFn: FetchLike = fetch,
+    private mode: MonitorMode = 'live',
   ) {
     health.register('qbittorrent');
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.timer || this.mode==='off') return;
     void this.tick();
     this.timer = setInterval(() => void this.tick(), this.config.intervalMs);
   }
@@ -66,7 +67,7 @@ export class QbittorrentMonitor {
   }
 
   async tick(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.mode==='off') return;
     this.running = true;
     try {
       const cookie = await this.login();
@@ -123,9 +124,11 @@ export class QbittorrentMonitor {
       };
       if (!initial && !previous) this.state.incrInfo('qbit.download-new');
       if (!initial && previous && !previous.complete && current.complete) {
-        await this.dispatcher.emit({
+        if (this.mode==='dry-run') this.state.incrInfo('qbit.download-complete');
+        else await this.dispatcher.emit({
           level: 'event',
           tag: 'qbit.download-complete',
+          member: { resource:stableId(hash),label:current.name,eventId:String(patch.completion_on) },
           message: `QBITTORRENT: descarga finalizada (${current.name})`,
           dedupKey: `qbit:complete:${stableId(hash)}`,
         });

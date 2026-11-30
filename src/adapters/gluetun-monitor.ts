@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isIP } from 'node:net';
 import type { HealthRegistry } from '../health.js';
 import type { IncidentManager } from '../incidents.js';
 import type { StateStore } from '../state.js';
@@ -16,7 +17,6 @@ export interface GluetunMonitorConfig {
   intervalMs: number;
 }
 
-interface VpnStatus { status: string }
 interface PublicIp {
   public_ip: string;
   city?: string;
@@ -59,33 +59,44 @@ export class GluetunMonitor {
     if (this.running) return;
     this.running = true;
     try {
-      const endpoint = await this.endpointFn();
-      const [vpn, publicIp] = await Promise.all([
-        getJson<VpnStatus>(this.fetchFn, `${endpoint}/v1/vpn/status`, this.config.apiKey),
-        getJson<PublicIp>(this.fetchFn, `${endpoint}/v1/publicip/ip`, this.config.apiKey),
-      ]);
-      if (vpn.status !== 'running') {
-        await this.incidents.observe({
-          key: 'gluetun.vpn', severity: 'critical', message: `GLUETUN: VPN no operativo (${vpn.status})`,
-        });
-      } else {
-        await this.incidents.observe({ key: 'gluetun.vpn', severity: 'ok', message: 'GLUETUN: VPN operativa' });
+      let status: unknown;
+      let publicIp: PublicIp | undefined;
+      try {
+        const endpoint = await this.endpointFn();
+        const [vpn, exit] = await Promise.allSettled([
+          getJson(this.fetchFn, `${endpoint}/v1/vpn/status`, this.config.apiKey),
+          getJson(this.fetchFn, `${endpoint}/v1/publicip/ip`, this.config.apiKey),
+        ]);
+        if (vpn.status === 'fulfilled' && isRecord(vpn.value)) status = vpn.value.status;
+        if (exit.status === 'fulfilled' && isRecord(exit.value)) {
+          const { public_ip, city, region, country } = exit.value;
+          if (typeof public_ip === 'string' && isIP(public_ip)) publicIp = {
+            public_ip, city: stringField(city), region: stringField(region), country: stringField(country),
+          };
+        }
+      } catch {
+        // Docker sin endpoint tampoco acredita una caida de la VPN.
       }
-      this.recordPublicIpChange(publicIp);
-      this.health.connected('gluetun');
-    } catch (err) {
-      this.health.disconnected('gluetun', 'consulta de VPN fallida');
-      this.log.warn({ err: String(err) }, 'consulta Gluetun falló');
-      await this.incidents.observe({
-        key: 'gluetun.vpn', severity: 'warning', message: 'GLUETUN: no se pudo comprobar el estado VPN',
-      });
+      if (status === 'stopped') {
+        this.health.connected('gluetun');
+        await this.incidents.observe({ key: 'gluetun.vpn', severity: 'critical', message: 'GLUETUN: VPN no operativo (stopped)' });
+      } else if (status === 'running' && publicIp) {
+        this.recordPublicIpChange(publicIp);
+        this.health.connected('gluetun');
+        await this.incidents.observe({ key: 'gluetun.vpn', severity: 'ok', message: 'GLUETUN: VPN operativa' });
+      } else {
+        this.health.disconnected('gluetun', 'consulta de VPN incompleta');
+        await this.incidents.observe({ key: 'gluetun.vpn', severity: 'warning', message: 'GLUETUN: no se pudo comprobar el estado VPN' });
+      }
+    } catch {
+      this.health.disconnected('gluetun', 'fallo local al procesar la muestra');
+      this.log.warn({}, 'Gluetun: fallo local de estado o notificacion');
     } finally {
       this.running = false;
     }
   }
 
   private recordPublicIpChange(current: PublicIp): void {
-    if (!current.public_ip) throw new Error('respuesta Gluetun sin IP publica');
     const key = 'gluetun.public-ip';
     const previous = this.state.getServiceBaseline(key);
     this.state.setServiceBaseline(key, current.public_ip);
@@ -96,13 +107,22 @@ export class GluetunMonitor {
   }
 }
 
-async function getJson<T>(fetchFn: FetchLike, url: string, apiKey: string): Promise<T> {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+async function getJson(fetchFn: FetchLike, url: string, apiKey: string): Promise<unknown> {
   const response = await fetchFn(url, {
     headers: { 'X-API-Key': apiKey },
+    redirect: 'error',
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`Gluetun HTTP ${response.status}`);
-  return response.json() as Promise<T>;
+  return response.json();
 }
 
 function dockerContainerEndpoint(socketPath: string, container: string, port: number): Promise<string> {

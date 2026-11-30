@@ -1,5 +1,7 @@
 import type { GatewayClient } from './gateway.js';
 import type { StateStore } from './state.js';
+import { transition, type Transition } from './transitions.js';
+import { groupFamily, type Member } from './bursts.js';
 
 export type Level = 'critical' | 'warning' | 'recovery' | 'event' | 'info';
 
@@ -7,24 +9,21 @@ export interface AtalayaEvent {
   level: Level;
   /** contador corto para el digest, ej. 'docker.stop' */
   tag: string;
+  count?: number;
   /** texto del SMS (excepto info); ASCII para no gastar en UCS-2 */
   message?: string;
   dedupKey?: string;
+  envelope?: Transition;
+  member?: Member;
 }
 
 interface Logger {
   info: (obj: object, msg: string) => void;
 }
 
-/**
- * Clases de evento → acción:
- *   critical → SMS inmediato (priority critical)
- *   warning  → SMS con dedup_key (priority high; repeticiones suprimidas y contabilizadas)
- *   recovery → SMS priority high cuando una alerta notificada vuelve a normal
- *   event    → SMS normal y contador para el digest (actividad esperada relevante)
- *   info     → contador local, va en el digest diario
- */
+/** El Gateway autoriza reglas y destinos; Atalaya no elige canales. */
 export class Dispatcher {
+  withdraw(episode: string): void { this.gateway.withdraw(episode); }
   private gateway: GatewayClient;
   private state: StateStore;
   private log: Logger;
@@ -36,18 +35,26 @@ export class Dispatcher {
   }
 
   async emit(event: AtalayaEvent): Promise<'accepted' | 'deduplicated' | 'rejected' | 'recorded'> {
-    this.log.info({ ...event }, 'evento');
+    this.log.info({ level: event.level, rule: event.envelope?.rule_id ?? event.tag }, 'evento');
     if (event.level === 'info') {
-      this.state.incrInfo(event.tag);
+      this.state.incrInfoBy(event.tag,event.count ?? 1);
+      return 'recorded';
+    }
+    const family=!event.envelope && groupFamily(event.tag,event.level);
+    if(family && event.member){
+      if(!this.gateway.recordBurst(family,event.member)) return 'deduplicated';
+      if(event.level==='event')this.state.incrInfo(event.tag);
+      else this.state.incrAlert('warning');
       return 'recorded';
     }
     if (event.level === 'event') this.state.incrInfo(event.tag);
     else this.state.incrAlert(event.level);
-    const result = await this.gateway.send({
-      message: event.message ?? event.tag,
-      priority: event.level === 'critical' ? 'critical' : event.level === 'event' ? 'normal' : 'high',
-      dedupKey: event.dedupKey,
-    });
+    if (event.level === 'recovery' && !event.envelope) throw new Error('recuperación sin episodio');
+    const activity = event.level === 'event';
+    const result = await this.gateway.send(event.envelope ?? transition(
+      event.tag + '.' + (activity ? 'activity' : event.level), activity ? 'activity' : 'opened',
+      event.message ?? event.tag,
+    ), event.envelope ? undefined : event.dedupKey);
     this.state.recordGateway(result.outcome);
     return result.outcome;
   }

@@ -38,7 +38,7 @@ function setup(mode: 'dry-run' | 'live' = 'live') {
   const gateway = fakeGateway();
   const dispatcher = new Dispatcher(gateway.client, state, silentLog);
   const incidents = new IncidentManager(state, dispatcher, mode, silentLog);
-  return { state, sent: gateway.sent, dispatcher, incidents };
+  return { state, sent: gateway.sent, dispatcher, incidents, gateway:gateway.client };
 }
 
 function healthySnapshot(): HostSnapshot {
@@ -70,15 +70,16 @@ describe('IncidentManager', () => {
     await incidents.observe({ key: 'x', severity: 'warning', message: 'X warning' });
     await incidents.observe({ key: 'x', severity: 'warning', message: 'X warning' });
     await incidents.observe({ key: 'x', severity: 'critical', message: 'X critical' });
-    expect(sent.map((item) => item.priority)).toEqual(['high', 'critical']);
-    expect(sent[0]?.dedupKey).not.toBe(sent[1]?.dedupKey);
+    expect(sent.map(item => item.rule_id)).toEqual(['x.warning', 'x.critical', 'x.warning']);
+    expect(sent[0]?.episode_id).not.toBe(sent[1]?.episode_id);
 
     await incidents.observe({ key: 'x', severity: 'ok', message: 'X normal' });
     expect(state.getIncident('x')).toBeDefined();
     await incidents.observe({ key: 'x', severity: 'ok', message: 'X normal' });
     expect(state.getIncident('x')).toBeUndefined();
-    expect(sent[2]).toMatchObject({ priority: 'high' });
-    expect(sent[2]?.message).toContain('RECUPERADO');
+    expect(sent[2]).toMatchObject({ episode_id: sent[0]?.episode_id, sequence: 2 });
+    expect(sent[3]).toMatchObject({ rule_id: 'x.critical', episode_id: sent[1]?.episode_id, sequence: 2 });
+    expect(sent[3]?.message).toContain('RECUPERADO');
   });
 
   it('dry-run conserva estado sin enviar', async () => {
@@ -145,7 +146,7 @@ describe('CanaryMonitor', () => {
     await monitor.checkTargets();
     await monitor.checkTargets();
     await monitor.checkTargets();
-    expect(sent.filter((item) => item.priority === 'critical')).toHaveLength(1);
+    expect(sent.filter((item) => item.rule_id.endsWith('.critical') && item.transition === 'opened')).toHaveLength(1);
     ok = true;
     await monitor.checkTargets();
     await monitor.checkTargets();
@@ -193,11 +194,35 @@ describe('SmartMonitor', () => {
     };
     await monitor.tick();
     expect(sent.some((item) => item.message.includes('reasignados +1'))).toBe(true);
-    expect(sent.filter((item) => item.priority === 'critical')).toHaveLength(2);
+    expect(sent.filter((item) => item.rule_id.endsWith('.critical') && item.transition === 'opened')).toHaveLength(2);
   });
 });
 
 describe('GluetunMonitor', () => {
+  it.each([
+    ['status ausente', {}, {public_ip:'192.0.2.1'}, 200, 200, 'warning'],
+    ['status nulo', null, {public_ip:'192.0.2.1'}, 200, 200, 'warning'],
+    ['en transicion', {status:'starting'}, {public_ip:'192.0.2.1'}, 200, 200, 'warning'],
+    ['credencial rechazada', {status:'stopped'}, {}, 401, 401, 'warning'],
+    ['salida invalida', {status:'running'}, {public_ip:'invalid'}, 200, 200, 'warning'],
+    ['consulta parcial', {status:'running'}, {}, 200, 503, 'warning'],
+    ['parada confirmada aun sin salida', {status:'stopped'}, {}, 200, 503, 'critical'],
+  ] as const)('%s: una sola observacion y sin registrar salida', async (_, status, ip, code, exitCode, severity) => {
+    const { incidents, sent, state } = setup();
+    const observe = vi.spyOn(incidents, 'observe');
+    const health = new HealthRegistry();
+    const fetchFn: typeof fetch = async (url, init) => {
+      expect(init?.redirect).toBe('error');
+      return String(url).endsWith('/status') ? Response.json(status, { status: code }) : Response.json(ip, { status: exitCode });
+    };
+    await new GluetunMonitor({dockerSocket:'', container:'vpn', controlPort:8000, apiKey:'fixture', intervalMs:60000},
+      incidents, state, health, silentLog, async () => 'http://vpn.test', fetchFn).tick();
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(sent.map(x => x.rule_id)).toEqual(['gluetun.vpn.' + severity]);
+    expect(state.getServiceBaseline('gluetun.public-ip')).toBeUndefined();
+    expect(health.snapshot().gluetun.connected).toBe(severity === 'critical');
+  });
+
   it('alerta si la VPN no está operativa, recupera y solo cuenta cambios de salida', async () => {
     const { incidents, sent, state } = setup();
     const health = new HealthRegistry();
@@ -234,8 +259,19 @@ describe('GluetunMonitor', () => {
 });
 
 describe('QbittorrentMonitor', () => {
+  it('dry-run cuenta la finalización pero no genera un grupo enviable',async()=>{
+    const {dispatcher,incidents,sent,state,gateway}=setup('dry-run');
+    let rid=0;
+    const fixture:typeof fetch=async url=>String(url).endsWith('/login')
+      ? new Response('Ok.',{headers:{'set-cookie':'SID=test'}})
+      : Response.json({rid:++rid,full_update:rid===1,torrents:{a:{name:'demo',completion_on:rid===1?0:100}}});
+    const monitor=new QbittorrentMonitor({url:'http://fixture',username:'u',password:'x',intervalMs:60000},
+      dispatcher,incidents,state,new HealthRegistry(),silentLog,fixture,'dry-run');
+    await monitor.tick();await monitor.tick();await gateway.flushBursts(undefined,undefined,()=>Date.now()+130000);
+    expect(sent).toHaveLength(0);expect(state.data.today.info['qbit.download-complete']).toBe(1);
+  });
   it('usa el baseline inicial, cuenta altas/finalizaciones y abre errores sin rutas', async () => {
-    const { dispatcher, incidents, sent, state } = setup();
+    const { dispatcher, incidents, sent, state, gateway } = setup();
     const health = new HealthRegistry();
     let round = 0;
     const fetchFn = vi.fn(async (url: string | URL) => {
@@ -268,13 +304,13 @@ describe('QbittorrentMonitor', () => {
     await monitor.tick();
     expect(state.data.today.info['qbit.download-new']).toBe(1);
     expect(state.data.today.info['qbit.download-complete']).toBe(1);
-    expect(sent[0]).toMatchObject({ priority: 'normal' });
-    expect(sent[0]?.message).toContain('descarga finalizada');
-    expect(sent[0]?.message).toContain('inicial');
-    expect(sent[0]?.dedupKey).toMatch(/^qbit:complete:[a-f0-9]{16}$/);
-    expect(sent[1]?.message).toContain('descarga con error');
-    expect(sent[1]?.message).toContain('documento privado');
-    expect(sent[1]?.message).not.toContain('/');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.message).toContain('descarga con error');
+    expect(sent[0]?.message).toContain('documento privado');
+    expect(sent[0]?.message).not.toContain('/');
+    await gateway.flushBursts(undefined,undefined,()=>Date.now()+120_000);
+    expect(sent[1]).toMatchObject({ transition:'activity',rule_id:'qbit.download-complete.activity' });
+    expect(sent[1]?.message).toContain('descarga finalizada: inicial');
 
     await monitor.tick();
     await monitor.tick();
@@ -284,6 +320,10 @@ describe('QbittorrentMonitor', () => {
 });
 
 describe('JellyfinMonitor', () => {
+  function withPublicInfo(sessions: typeof fetch): typeof fetch {
+    return (url, init) => String(url).endsWith('/System/Info/Public')
+      ? Promise.resolve(Response.json({ Id: 'server', Version: 'fixture' })) : sessions(url, init);
+  }
   it('no notifica el baseline y envía conexiones/reproducción sin IP completa', async () => {
     const { incidents, state } = setup();
     const events = fakeGateway();
@@ -312,7 +352,7 @@ describe('JellyfinMonitor', () => {
     }) as typeof fetch;
     const located: string[] = [];
     const monitor = new JellyfinMonitor({ url: 'http://jellyfin.test', apiKey: 'key', intervalMs: 60_000 },
-      'live', dispatcher, incidents, state, health, silentLog, fetchFn, async (ip) => {
+      'live', dispatcher, incidents, state, health, silentLog, withPublicInfo(fetchFn), async (ip) => {
         located.push(ip);
         return 'Lima, Peru';
       });
@@ -322,7 +362,7 @@ describe('JellyfinMonitor', () => {
     expect(state.data.today.info['jellyfin.session-new']).toBeUndefined();
 
     await monitor.tick();
-    expect(events.sent[0]).toMatchObject({ priority: 'normal' });
+    expect(events.sent[0]).toMatchObject({ transition: 'activity' });
     expect(events.sent[0]?.message).toContain('Ana reproduce Serie - Episodio 1');
     expect(events.sent[0]?.message).not.toContain('198.51.100.15');
 
@@ -343,7 +383,7 @@ describe('JellyfinMonitor', () => {
     const located: string[] = [];
     const monitor = new JellyfinMonitor({ url: 'http://jellyfin.test', apiKey: 'key', intervalMs: 60_000 },
       'live', dispatcher, incidents, state, new HealthRegistry(), silentLog,
-      (async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: '192.168.1.20:8096' }])) as typeof fetch,
+      withPublicInfo(async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: '192.168.1.20:8096' }])),
       async (ip) => { located.push(ip); return 'no deberia usarse'; });
 
     await monitor.tick();
@@ -362,7 +402,7 @@ describe('JellyfinMonitor', () => {
     const located: string[] = [];
     const monitor = new JellyfinMonitor({ url: 'http://jellyfin.test', apiKey: 'key', intervalMs: 60_000 },
       'live', dispatcher, incidents, state, new HealthRegistry(), silentLog,
-      (async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint }])) as typeof fetch,
+      withPublicInfo(async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint }])),
       async (ip) => { located.push(ip); return 'Santiago, Chile'; });
 
     await monitor.tick();
@@ -381,7 +421,7 @@ describe('JellyfinMonitor', () => {
     const located: string[] = [];
     const monitor = new JellyfinMonitor({ url: 'http://jellyfin.test', apiKey: 'key', intervalMs: 60_000 },
       'live', dispatcher, incidents, state, new HealthRegistry(), silentLog,
-      (async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint, NowPlayingItem: media }])) as typeof fetch,
+      withPublicInfo(async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint, NowPlayingItem: media }])),
       async (ip) => {
         located.push(ip);
         return ip === '198.51.100.20' ? 'Tirana, Albania' : 'Lima, Peru';
@@ -407,7 +447,7 @@ describe('JellyfinMonitor', () => {
     let media: { Name: string } | undefined;
     const monitor = new JellyfinMonitor({ url: 'http://jellyfin.test', apiKey: 'key', intervalMs: 60_000 },
       'live', dispatcher, incidents, state, new HealthRegistry(), silentLog,
-      (async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint, NowPlayingItem: media }])) as typeof fetch,
+      withPublicInfo(async () => Response.json([{ Id: 's1', UserName: 'Ana', DeviceName: 'TV', RemoteEndPoint: endpoint, NowPlayingItem: media }])),
       async (ip) => {
         if (ip === '203.0.113.20') throw new Error('GeoIP temporalmente no disponible');
         return 'Tirana, Albania';

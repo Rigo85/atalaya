@@ -10,6 +10,18 @@ export interface EgressSnapshot {
   sampledAt: string;
 }
 
+export class EgressDataError extends Error {}
+
+export function parseEgressReport(value: unknown): EgressSnapshot {
+  if (!value || typeof value !== 'object') throw new EgressDataError('informe de egress invalido');
+  const { day_bytes: dayBytes, month_bytes: monthBytes, sampled_at: sampledAt } = value as Record<string, unknown>;
+  if (typeof dayBytes !== 'number' || !Number.isSafeInteger(dayBytes) || dayBytes < 0 ||
+      typeof monthBytes !== 'number' || !Number.isSafeInteger(monthBytes) || monthBytes < dayBytes ||
+      typeof sampledAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(sampledAt) ||
+      !Number.isFinite(Date.parse(sampledAt))) throw new EgressDataError('informe de egress invalido');
+  return { dayBytes, monthBytes, sampledAt };
+}
+
 export interface NavidromeClientRecord {
   user: string;
   mediaId: string;
@@ -30,14 +42,7 @@ export class RemoteVpsClient {
   }
 
   async egress(): Promise<EgressSnapshot> {
-    const value = await this.run<Record<string, unknown>>('egress');
-    const dayBytes = Number(value.day_bytes);
-    const monthBytes = Number(value.month_bytes);
-    const sampledAt = String(value.sampled_at ?? '');
-    if (!Number.isFinite(dayBytes) || dayBytes < 0 || !Number.isFinite(monthBytes) || monthBytes < 0 || !sampledAt) {
-      throw new Error('respuesta egress inválida');
-    }
-    return { dayBytes, monthBytes, sampledAt };
+    return parseEgressReport(await this.run<unknown>('egress'));
   }
 
   async navidromeClients(): Promise<NavidromeClientRecord[]> {
@@ -65,6 +70,7 @@ export class RemoteVpsClient {
     try {
       return JSON.parse(stdout) as T;
     } catch {
+      if (command === 'egress') throw new EgressDataError('informe de egress no es JSON');
       throw new Error(`respuesta ${command} no es JSON`);
     }
   }

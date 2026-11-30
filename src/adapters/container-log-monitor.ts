@@ -64,6 +64,10 @@ export class ContainerLogMonitor {
       const lines = await this.readLogs(this.cfg.container, since);
       this.state.setServiceBaseline(this.cfg.stateKey, now.toISOString());
       this.health.connected(this.cfg.adapter);
+      await this.incidents.observe({
+        key: `${this.cfg.incidentKey}.reader`, severity: 'ok',
+        message: `${this.cfg.serviceLabel}: lectura de logs operativa`,
+      });
       const errors = lines.filter(this.cfg.matchesError).length;
       if (initial) {
         if (errors) this.state.incrInfoBy(`${this.cfg.tag}.log-baseline`, errors);

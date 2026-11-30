@@ -1,18 +1,37 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GatewayClient } from '../src/gateway.js';
 
-const cfg = { url: 'http://gateway.test', apiKey: 'key', recipients: ['+15555550100'] };
-const opts = { message: 'alerta', priority: 'critical' as const };
+import { transition } from '../src/transitions.js';
+import { receipt } from './helpers.js';
+
+const cfg = { url: 'http://gateway.test', apiKey: 'key' };
+const opts = transition('test.critical', 'opened', 'alerta');
 
 function logger() {
   return { warn: vi.fn(), error: vi.fn() };
 }
 
 describe('GatewayClient', () => {
+  it.each([true, false])('el cierre crítico repetido exige un DONE correlacionado para SMS: %s', async valid => {
+    const item=transition('test.critical','recovered','prueba');
+    const b=await receipt(item).json();
+    Object.assign(b.routes[1],{state:'provider_accepted',reason:'goip_done',attempts:1,
+      goip_confirmed:valid,provider_message_id:null,provider_accepted_at:new Date().toISOString()});
+    const client=new GatewayClient(cfg,logger(),async()=>Response.json(b,{status:200}));
+    expect((await client.send(item)).outcome).toBe(valid?'deduplicated':'rejected');
+  });
+  it.each([true, false])('un recibo físico repetido exige evidencia de Telegram: %s', async valid => {
+    const item = transition('test.activity', 'activity', 'prueba');
+    const b = await receipt(item).json();
+    Object.assign(b.routes[0], { state: 'provider_accepted', reason: 'telegram_accepted', attempts: 1,
+      provider_message_id: valid ? 24 : null, provider_accepted_at: new Date().toISOString() });
+    const client = new GatewayClient(cfg, logger(), async () => Response.json(b, {status: 200}));
+    expect((await client.send(item)).outcome).toBe(valid ? 'deduplicated' : 'rejected');
+  });
   it('acepta una notificación encolada y una deduplicada', async () => {
     for (const response of [
-      new Response('{"status":"queued"}', { status: 202 }),
-      new Response('{"status":"suppressed","reason":"dedup"}', { status: 200 }),
+      receipt(opts),
+      receipt(opts, 200),
     ]) {
       const client = new GatewayClient(cfg, logger(), vi.fn(async () => response) as typeof fetch);
       expect((await client.send(opts)).outcome).toBe(response.status === 200 ? 'deduplicated' : 'accepted');
@@ -43,7 +62,7 @@ describe('GatewayClient', () => {
   it('503 respeta Retry-After antes de reintentar', async () => {
     const fetchFn = vi.fn()
       .mockResolvedValueOnce(new Response('{}', { status: 503, headers: { 'retry-after': '60' } }))
-      .mockResolvedValueOnce(new Response('{"status":"queued"}', { status: 202 }));
+      .mockResolvedValueOnce(receipt(opts));
     const delays: number[] = [];
     const client = new GatewayClient(
       cfg,
@@ -59,7 +78,7 @@ describe('GatewayClient', () => {
   it('limita Retry-After remoto a cinco minutos', async () => {
     const fetchFn = vi.fn()
       .mockResolvedValueOnce(new Response('{}', { status: 503, headers: { 'retry-after': '3600' } }))
-      .mockResolvedValueOnce(new Response('{"status":"queued"}', { status: 202 }));
+      .mockResolvedValueOnce(receipt(opts));
     const delays: number[] = [];
     const client = new GatewayClient(
       cfg,

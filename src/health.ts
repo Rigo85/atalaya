@@ -1,7 +1,8 @@
-export type AdapterName = 'docker' | 'pm2' | 'host' | 'vps' | 'canary' | 'backup' | 'smart' | 'gluetun' | 'qbittorrent' | 'jellyfin' | 'aonsoku' | 'aonsoku-logs' | 'navidrome' | 'navidrome-logs';
+export type AdapterName = 'docker' | 'pm2' | 'pm2-availability' | 'host' | 'vps' | 'canary' | 'backup' | 'smart' | 'gluetun' | 'qbittorrent' | 'jellyfin' | 'jellyfin-sessions' | 'aonsoku' | 'aonsoku-logs' | 'navidrome' | 'navidrome-logs' | 'katu-postgres';
 
 export interface AdapterHealth {
   connected: boolean;
+  checkedAt: string | null;
   lastConnectedAt: string | null;
   lastEventAt: string | null;
   lastError: string | null;
@@ -19,17 +20,21 @@ export class HealthRegistry {
     this.get(name);
   }
 
-  connected(name: AdapterName): void {
+  has(name: AdapterName): boolean { return this.adapters.has(name); }
+
+  connected(name: AdapterName, at = new Date().toISOString()): void {
     const health = this.get(name);
     if (health.lastConnectedAt !== null && !health.connected) health.reconnects++;
     health.connected = true;
-    health.lastConnectedAt = new Date().toISOString();
+    health.lastConnectedAt = at;
+    health.checkedAt = health.lastConnectedAt;
     health.lastError = null;
   }
 
-  disconnected(name: AdapterName, error: string): void {
+  disconnected(name: AdapterName, error: string, at = new Date().toISOString()): void {
     const health = this.get(name);
     health.connected = false;
+    health.checkedAt = at;
     health.lastError = error;
   }
 
@@ -58,5 +63,5 @@ export class HealthRegistry {
 }
 
 function emptyHealth(): AdapterHealth {
-  return { connected: false, lastConnectedAt: null, lastEventAt: null, lastError: null, reconnects: 0 };
+  return { connected: false, checkedAt:null, lastConnectedAt: null, lastEventAt: null, lastError: null, reconnects: 0 };
 }

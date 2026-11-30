@@ -2,36 +2,46 @@ import pino from 'pino';
 import { config } from './config.js';
 import { StateStore } from './state.js';
 import { GatewayClient } from './gateway.js';
+import { TransitionJournal } from './transition-journal.js';
 import { Dispatcher } from './dispatcher.js';
 import { DigestScheduler } from './digest.js';
 import { DockerWatcher } from './adapters/docker-events.js';
+import { DockerCatalog } from './docker-catalog.js';
+import { listenCatalog } from './catalog-control.js';
 import { Pm2Watcher } from './adapters/pm2-bus.js';
+import { Pm2Availability, warningProcesses } from './adapters/pm2-availability.js';
 import { HealthRegistry } from './health.js';
+import { MonitorPublisher, projectMonitor } from './monitor-projection.js';
 import { IncidentManager } from './incidents.js';
 import { HostMonitor, LocalHostCollector } from './adapters/host-monitor.js';
-import { RemoteVpsClient } from './adapters/remote-vps.js';
+import { EgressDataError, RemoteVpsClient } from './adapters/remote-vps.js';
 import { CanaryMonitor } from './adapters/canary.js';
 import { BackupMonitor } from './adapters/backup-monitor.js';
 import { SmartMonitor } from './adapters/smart-monitor.js';
 import { GluetunMonitor } from './adapters/gluetun-monitor.js';
 import { QbittorrentMonitor } from './adapters/qbittorrent-monitor.js';
-import { JellyfinMonitor, mmdbLocator } from './adapters/jellyfin-monitor.js';
+import { configuredJellyfin, JellyfinMonitor, mmdbLocator } from './adapters/jellyfin-monitor.js';
 import { StaticWebMonitor } from './adapters/static-web-monitor.js';
 import { ContainerLogMonitor, aonsokuLogError, navidromeLogError } from './adapters/container-log-monitor.js';
 import { NavidromeMonitor } from './adapters/navidrome-monitor.js';
+import { KatuPgMonitor, probeKatu } from './adapters/katu-postgres.js';
 
 const log = pino({ level: config.logLevel });
 
 const state = new StateStore(config.statePath);
 const gateway = new GatewayClient(
-  { url: config.gatewayUrl, apiKey: config.apiKey, recipients: config.recipients },
-  log,
+  { url: config.gatewayUrl, apiKey: config.apiKey,burstWindows:config.burstWindows },
+  log, fetch, undefined, new TransitionJournal(config.statePath + '.v2.sqlite'),
 );
 const dispatcher = new Dispatcher(gateway, state, log);
 const health = new HealthRegistry();
 const incidents = new IncidentManager(state, dispatcher, config.hostMonitorMode, log);
 
 const monitors: Array<{ start: () => void; stop: () => void }> = [];
+if (config.katuPgEnabled && config.hostMonitorMode !== 'off') {
+  monitors.push(new KatuPgMonitor(signal => probeKatu(config.katuPg, signal), config.hostMonitorMode,
+    incidents, state, health, log));
+}
 const mounts = [...new Set([...config.systemMounts, ...config.mediaMounts])];
 if (config.hostMonitorMode !== 'off' && mounts.length) {
   const collector = new LocalHostCollector(mounts);
@@ -93,15 +103,12 @@ if (config.hostMonitorMode !== 'off' && config.qbittorrentUrl
     username: config.qbittorrentUsername,
     password: config.qbittorrentPassword,
     intervalMs: config.qbittorrentCheckMs,
-  }, dispatcher, incidents, state, health, log));
+  }, dispatcher, incidents, state, health, log, fetch, config.hostMonitorMode));
 }
 
-if (config.hostMonitorMode !== 'off' && config.jellyfinUrl && config.jellyfinApiKey) {
-  monitors.push(new JellyfinMonitor({
-    url: config.jellyfinUrl,
-    apiKey: config.jellyfinApiKey,
-    intervalMs: config.jellyfinCheckMs,
-  }, config.hostMonitorMode, dispatcher, incidents, state, health, log, fetch,
+const jellyfin = configuredJellyfin(config);
+if (jellyfin) {
+  monitors.push(new JellyfinMonitor(jellyfin, config.hostMonitorMode, dispatcher, incidents, state, health, log, fetch,
   mmdbLocator(config.geoIpLookupCommand, config.geoIpDatabase)));
 }
 
@@ -142,37 +149,64 @@ const digest = new DigestScheduler(
   health,
   async () => {
     if (!remoteVps) return { activeIncidents: state.activeIncidentCount() };
+    let egress;
     try {
-      const egress = await remoteVps.egress();
-      await incidents.observe({ key: 'vps.egress', severity: 'ok', message: 'OCI egress disponible' });
-      return {
-        activeIncidents: state.activeIncidentCount(),
-        egressDayBytes: egress.dayBytes,
-        egressMonthBytes: egress.monthBytes,
-      };
+      egress = await remoteVps.egress();
     } catch (err) {
       await incidents.observe({
-        key: 'vps.egress', severity: 'warning', message: `OCI egress: sin datos (${String(err)})`,
+        key: 'vps.egress', severity: 'warning', message: err instanceof EgressDataError
+          ? 'OCI egress: informe recibido con datos invalidos' : 'OCI egress: no se pudo consultar el informe',
       });
       return { activeIncidents: state.activeIncidentCount(), egressUnavailable: true };
     }
+    await incidents.observe({ key: 'vps.egress', severity: 'ok', message: 'OCI egress disponible' });
+    return {
+      activeIncidents: state.activeIncidentCount(),
+      egressDayBytes: egress.dayBytes,
+      egressMonthBytes: egress.monthBytes,
+    };
   },
 );
+const catalog = new DockerCatalog(config.statePath + '.v2.sqlite');
+catalog.importLegacyFile(config.statePath);
+// Failure of the optional editor must not stop monitoring or substitute a second writer.
+let editor:Awaited<ReturnType<typeof listenCatalog>>|undefined;
+if(process.env.CATALOG_CONTROL_SOCKET) {
+  try{editor=await listenCatalog(process.env.CATALOG_CONTROL_SOCKET,catalog);}
+  catch{log.warn({},'editor del catálogo no disponible; continúa la observación');}
+}
 const docker = new DockerWatcher(
   dispatcher,
-  state,
+  catalog,
+  new IncidentManager(state, dispatcher, 'live', log),
   { sockPath: config.dockerSock, downGraceMs: config.downGraceMs, ignore: config.dockerIgnore },
   log,
   health,
 );
+const expectedWarning = warningProcesses(config.pm2ExpectedWarning,'atalaya');
 const pm2Watcher = new Pm2Watcher(
   dispatcher,
-  { stormCount: config.stormCount, stormWindowMs: config.stormWindowMs, selfName: 'atalaya' },
+  { stormCount: config.stormCount, stormWindowMs: config.stormWindowMs, selfName: 'atalaya', expectedWarning },
   log,
   Date.now,
   health,
 );
 
+const project=process.env.PANEL_PROJECTION_ENABLED==='true';
+const availability=new Pm2Availability(expectedWarning, () => pm2Watcher.verifiedSnapshot(),
+  new IncidentManager(state,dispatcher,'live',log), health, log, Date.now, project);
+if(expectedWarning.size || project) monitors.push(availability);
+if(project) monitors.push(new MonitorPublisher(process.env.PANEL_GATEWAY_URL??'http://127.0.0.1:8090',config.apiKey,
+  ()=>projectMonitor(state,catalog,health,availability.projection(),expectedWarning,{
+    docker:30000,'pm2-availability':30000,host:config.hostCheckMs,vps:config.vpsCheckMs,smart:config.smartCheckMs,
+    backup:config.backupCheckMs,gluetun:config.gluetunCheckMs,qbittorrent:config.qbittorrentCheckMs,
+    jellyfin:config.jellyfinCheckMs,'jellyfin-sessions':config.jellyfinCheckMs,'katu-postgres':60000,
+    aonsoku:config.aonsokuCheckMs,'aonsoku-logs':config.serviceLogCheckMs,
+    navidrome:config.navidromeCheckMs,'navidrome-logs':config.serviceLogCheckMs,
+  },config.hostMonitorMode), log));
+
+gateway.start(family=>family==='pm2.restart'?pm2Watcher.currentStates():docker.currentStates(),
+  outcome=>state.recordGateway(outcome));
 digest.start();
 pm2Watcher.start();
 docker.start().catch((err) => {
@@ -182,7 +216,7 @@ for (const monitor of monitors) monitor.start();
 
 void dispatcher.emit({ level: 'info', tag: 'atalaya.start' });
 log.info(
-  { digestHour: config.digestHour, recipients: config.recipients.length },
+  { digestHour: config.digestHour, protocol: 'v2' },
   'atalaya observando',
 );
 
@@ -190,6 +224,7 @@ let shuttingDown = false;
 const shutdown = async (signal: string): Promise<void> => {
   if (shuttingDown) return;
   shuttingDown = true;
+  if(editor){editor.close();editor.closeAllConnections();}
   log.info({ signal }, 'apagando');
   digest.stop();
   docker.stop();

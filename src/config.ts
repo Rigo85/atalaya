@@ -7,12 +7,6 @@ function required(name: string): string {
   return v;
 }
 
-const recipients = (process.env.ALERT_RECIPIENTS ?? '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-if (recipients.length === 0) throw new Error('ALERT_RECIPIENTS vacío: al menos un número');
-
 function numberEnv(name: string, fallback: number): number {
   const value = Number(process.env[name] ?? fallback);
   if (!Number.isFinite(value) || value < 0) throw new Error(`${name} inválido`);
@@ -21,6 +15,12 @@ function numberEnv(name: string, fallback: number): number {
 
 function listEnv(name: string): string[] {
   return (process.env[name] ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+}
+
+function burstWindow(name:string,fallback:number):number {
+  const v=numberEnv(name,fallback);
+  if(!Number.isSafeInteger(v)||v<1000||v>120000)throw new Error(`${name} fuera de 1000..120000 ms`);
+  return v;
 }
 
 function monitorMode(): MonitorMode {
@@ -53,11 +53,15 @@ function canaryTargets(): CanaryTargetConfig[] {
 export const config = {
   gatewayUrl: (process.env.GATEWAY_URL ?? 'http://localhost:8090').replace(/\/+$/, ''),
   apiKey: required('ATALAYA_API_KEY'),
-  recipients,
   digestHour: Number(process.env.DIGEST_HOUR ?? 21),
   logLevel: process.env.LOG_LEVEL ?? 'info',
   statePath: process.env.STATE_PATH ?? 'state.json',
+  burstWindows:{restartMs:burstWindow('RESTART_BATCH_MS',30_000),downloadMs:burstWindow('DOWNLOAD_BATCH_MS',120_000)},
+  pm2ExpectedWarning: listEnv('PM2_EXPECTED_WARNING'),
   hostMonitorMode: monitorMode(),
+  katuPgEnabled: process.env.KATU_PG_ENABLED === 'true',
+  katuPg: {host: process.env.KATU_PG_HOST ?? '', port: Number(process.env.KATU_PG_PORT ?? 5432),
+    passwordFile: process.env.KATU_PG_PASSWORD_FILE ?? ''},
   hostCheckMs: numberEnv('HOST_CHECK_MS', 60_000),
   systemMounts: listEnv('HOST_SYSTEM_MOUNTS'),
   mediaMounts: listEnv('HOST_MEDIA_MOUNTS'),
@@ -86,7 +90,7 @@ export const config = {
   qbittorrentCheckMs: numberEnv('QBITTORRENT_CHECK_MS', 60_000),
   jellyfinUrl: (process.env.JELLYFIN_URL ?? '').replace(/\/+$/, ''),
   jellyfinApiKey: process.env.JELLYFIN_API_KEY ?? '',
-  jellyfinCheckMs: numberEnv('JELLYFIN_CHECK_MS', 60_000),
+  jellyfinCheckMs: numberEnv('JELLYFIN_CHECK_MS', 30_000),
   geoIpDatabase: process.env.GEOIP_CITY_DATABASE ?? '',
   geoIpLookupCommand: process.env.GEOIP_LOOKUP_COMMAND ?? '',
   aonsokuUrl: (process.env.AONSOKU_URL ?? '').replace(/\/+$/, ''),

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DockerWatcher, type DockerEventMsg } from '../src/adapters/docker-events.js';
+import { DockerCatalog } from '../src/docker-catalog.js';
 import { Pm2Watcher, type Pm2Like } from '../src/adapters/pm2-bus.js';
 import { StaticWebMonitor } from '../src/adapters/static-web-monitor.js';
 import { ContainerLogMonitor, aonsokuLogError, navidromeLogError } from '../src/adapters/container-log-monitor.js';
@@ -10,67 +11,51 @@ import { IncidentManager } from '../src/incidents.js';
 import { makeDispatcher, silentLog } from './helpers.js';
 
 function dockerEvent(name: string, action: string, exitCode?: number): DockerEventMsg {
-  return {
-    Type: 'container',
-    Action: action,
-    Actor: { Attributes: { name, ...(exitCode !== undefined ? { exitCode: String(exitCode) } : {}) } },
-  };
+  return { Type:'container',Action:action,Actor:{Attributes:{name, ...(exitCode !== undefined ? {exitCode:String(exitCode)} : {})}} };
 }
 
-describe('DockerWatcher (reglas)', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
-  function makeWatcher() {
-    const ctx = makeDispatcher();
-    const watcher = new DockerWatcher(
-      ctx.dispatcher,
-      ctx.state,
-      { sockPath: '/dev/null', downGraceMs: 90_000, ignore: ['buildx'] },
-      silentLog,
-    );
-    return { watcher, ...ctx };
+describe('DockerWatcher (señales)', () => {
+  function setup() {
+    const ctx = makeDispatcher(), catalog = new DockerCatalog();
+    const incidents = new IncidentManager(ctx.state, ctx.dispatcher, 'live', silentLog);
+    const watcher = new DockerWatcher(ctx.dispatcher,catalog,incidents,{sockPath:'/dev/null',downGraceMs:90_000,ignore:['buildx']},silentLog);
+    return { ...ctx,catalog,watcher };
   }
-
-  it('die exit!=0 sin volver → critical tras la gracia', async () => {
-    const { watcher, sent } = makeWatcher();
-    watcher.handleEvent(dockerEvent('nextcloud', 'die', 137));
-    expect(sent).toHaveLength(0); // aún en gracia
-    await vi.advanceTimersByTimeAsync(90_000);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ priority: 'critical' });
-    expect(sent[0]?.message).toContain('nextcloud caido (exit 137)');
+  it('reinicio inesperado de un esperado: aviso distinto de una ausencia confirmada', async () => {
+    const {watcher,catalog,sent,flush} = setup();
+    catalog.set('container:cache','expected','critical',0);
+    await watcher.handleEvent(dockerEvent('cache','die',137));
+    await watcher.handleEvent(dockerEvent('cache','start'));
+    expect(sent).toHaveLength(0);
+    await flush();
+    expect(sent.map(t=>t.rule_id)).toEqual(['docker.restart.warning']);
   });
-
-  it('die exit!=0 y vuelve dentro de la gracia → warning agrupada', async () => {
-    const { watcher, sent } = makeWatcher();
-    watcher.handleEvent(dockerEvent('mi-redis', 'die', 1));
-    await vi.advanceTimersByTimeAsync(30_000);
-    watcher.handleEvent(dockerEvent('mi-redis', 'start'));
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ priority: 'high', dedupKey: 'docker:restart:mi-redis' });
-  });
-
-  it('stop ordenado (exit 0) → sin SMS, cuenta en digest y conserva el inventario', async () => {
-    const { watcher, sent, state } = makeWatcher();
-    state.addExpectedContainer('it-tools');
-    watcher.handleEvent(dockerEvent('it-tools', 'die', 0));
-    await vi.advanceTimersByTimeAsync(120_000);
+  it('un stop limpio se registra y no cambia la política; no se promueve por start', async () => {
+    const {watcher,catalog,sent,state} = setup();
+    catalog.set('container:worker','expected','warning',0);
+    await watcher.handleEvent(dockerEvent('worker','die',0));
+    await watcher.handleEvent(dockerEvent('random_task','start'));
     expect(sent).toHaveLength(0);
     expect(state.data.today.info['docker.stop']).toBe(1);
-    expect(state.data.expectedContainers).toContain('it-tools');
+    expect(catalog.policy('container:worker')?.kind).toBe('expected');
+    expect(catalog.policy('container:random_task')).toBeUndefined();
   });
-
-  it('oom → critical directo; unhealthy → warning; ignorados no reportan', async () => {
-    const { watcher, sent } = makeWatcher();
-    watcher.handleEvent(dockerEvent('jellyfin', 'oom'));
-    watcher.handleEvent(dockerEvent('navidrome', 'health_status: unhealthy'));
-    watcher.handleEvent(dockerEvent('algo-buildx-tmp', 'die', 137));
-    await vi.advanceTimersByTimeAsync(200_000);
-    expect(sent).toHaveLength(2);
-    expect(sent[0]?.message).toContain('OOM');
-    expect(sent[1]).toMatchObject({ dedupKey: 'docker:unhealthy:navidrome' });
+  it('OOM y unhealthy de servicios declarados; un recurso desconocido no produce un crítico', async () => {
+    const {watcher,catalog,sent} = setup();
+    catalog.set('container:media','expected','critical',0);
+    await watcher.handleEvent(dockerEvent('media','oom'));
+    await watcher.handleEvent(dockerEvent('media','health_status: unhealthy'));
+    await watcher.handleEvent(dockerEvent('temporal','oom'));
+    expect(sent.map(t=>t.rule_id)).toEqual(['docker.oom.critical','docker.unhealthy.warning']);
+  });
+  it('un job sólo avisa su propio fallo; silencia retirados aunque emitan eventos', async () => {
+    const {watcher,catalog,sent} = setup();
+    catalog.set('job:code/db','job','warning',0);
+    catalog.set('container:old','retired','critical',0);
+    await watcher.handleEvent({Type:'container',Action:'die',Actor:{ID:'job-instance',Attributes:{
+      'com.docker.compose.project':'code','com.docker.compose.service':'db','com.docker.compose.oneoff':'True',exitCode:'2'}}});
+    await watcher.handleEvent(dockerEvent('old','oom'));
+    expect(sent.map(t=>t.rule_id)).toEqual(['docker.job-failed.warning']);
   });
 });
 
@@ -86,12 +71,11 @@ describe('Pm2Watcher (reglas)', () => {
     return { watcher, ...ctx };
   }
 
-  it('restart suelto y tormenta → critical, con una sola alerta de tormenta', async () => {
+  it('restart suelto → actividad; tormenta → critical, con una sola alerta de tormenta', async () => {
     const now = { t: 1_000_000 };
-    const { watcher, sent } = makeWatcher(now);
+    const { watcher, sent, flush } = makeWatcher(now);
     await watcher.handleEvent({ event: 'restart', process: { name: 'neutron' } });
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ priority: 'critical', dedupKey: 'pm2:restart:neutron' });
+    expect(sent).toHaveLength(0);
 
     now.t += 60_000;
     await watcher.handleEvent({ event: 'restart', process: { name: 'neutron' } });
@@ -100,10 +84,13 @@ describe('Pm2Watcher (reglas)', () => {
     now.t += 1_000;
     await watcher.handleEvent({ event: 'restart', process: { name: 'neutron' } });
 
-    const restarts = sent.filter((s) => s.dedupKey === 'pm2:restart:neutron');
-    const storms = sent.filter((s) => s.dedupKey === 'pm2:storm:neutron');
-    expect(restarts).toHaveLength(2);
-    expect(restarts.every((item) => item.priority === 'critical')).toBe(true);
+    expect(sent.map(s=>s.rule_id)).toEqual(['pm2.storm.critical']);
+    await flush();
+    const restarts = sent.filter((s) => s.rule_id === 'pm2.restart.activity');
+    const storms = sent.filter((s) => s.rule_id === 'pm2.storm.critical');
+    expect(restarts).toHaveLength(1);
+    expect(restarts[0]?.message).toContain('4 señales de reinicio en 1 servicio');
+    expect(restarts.every((item) => item.transition === 'activity')).toBe(true);
     expect(storms).toHaveLength(1);
     expect(storms[0]?.message).toContain('bucle de reinicios');
   });
@@ -112,7 +99,7 @@ describe('Pm2Watcher (reglas)', () => {
     const now = { t: 1 };
     const { watcher, sent } = makeWatcher(now);
     await watcher.handleEvent({ event: 'restart overlimit', process: { name: 'senet' } });
-    expect(sent[0]).toMatchObject({ priority: 'critical', dedupKey: 'pm2:errored:senet' });
+    expect(sent[0]).toMatchObject({ rule_id: 'pm2.errored.critical' });
   });
 
   it('se ignora a sí mismo y los stop van al digest', async () => {
@@ -178,7 +165,7 @@ describe('StaticWebMonitor', () => {
     await monitor.tick();
     expect(sent).toHaveLength(0);
     await monitor.tick();
-    expect(sent[0]).toMatchObject({ priority: 'high' });
+    expect(sent[0]).toMatchObject({ rule_id: expect.stringMatching(/\.warning$/) });
     expect(sent[0]?.message).toContain('AONSOKU');
   });
 });
@@ -202,10 +189,35 @@ describe('ContainerLogMonitor', () => {
     now.value = new Date('2026-07-15T10:01:00Z');
     lines = ['level=error msg=x', 'level=warn error=40', 'panic: x'];
     await monitor.tick();
-    expect(sent[0]).toMatchObject({ priority: 'high' });
+    expect(sent[0]).toMatchObject({ rule_id: expect.stringMatching(/\.warning$/) });
     expect(sent[0]?.message).toContain('3 errores');
     expect(aonsokuLogError('x 502 y')).toBe(true);
     expect(aonsokuLogError('x 404 y')).toBe(false);
+  });
+
+  it('cierra el incidente del lector despues de dos lecturas sanas', async () => {
+    const { dispatcher, sent, state } = makeDispatcher();
+    const incidents = new IncidentManager(state, dispatcher, 'live', silentLog);
+    let failing = true;
+    const monitor = new ContainerLogMonitor({
+      container: 'navidrome', adapter: 'navidrome-logs', stateKey: 'test.reader.cursor', tag: 'navidrome',
+      incidentKey: 'navidrome.logs', serviceLabel: 'NAVIDROME', intervalMs: 60_000,
+      errorThreshold: 3, matchesError: navidromeLogError,
+    }, incidents, state, new HealthRegistry(), silentLog, async () => {
+      if (failing) throw new Error('docker logs no disponible');
+      return [];
+    });
+
+    await monitor.tick();
+    expect(state.getIncident('navidrome.logs.reader')).toBeDefined();
+    expect(sent).toHaveLength(1);
+
+    failing = false;
+    await monitor.tick();
+    expect(state.getIncident('navidrome.logs.reader')?.healthyObservations).toBe(1);
+    await monitor.tick();
+    expect(state.getIncident('navidrome.logs.reader')).toBeUndefined();
+    expect(sent.at(-1)?.message).toContain('RECUPERADO');
   });
 });
 
@@ -421,7 +433,7 @@ describe('NavidromeMonitor', () => {
     title = 'Tema dos';
     await monitor.tick();
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ priority: 'normal' });
+    expect(sent[0]).toMatchObject({ transition: 'activity' });
     expect(sent[0]?.message).toContain('NAVIDROME: usuario reproduce Artista - Tema dos');
     expect(fetchFn.mock.calls.some(([url]) => String(url).includes('/rest/getNowPlaying.view'))).toBe(true);
   });

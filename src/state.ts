@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
+import type { Transition } from './transitions.js';
 
 // Periodo de conteo = digest→digest (no medianoche): al enviar el digest se rota.
 export interface DayStats {
@@ -21,11 +22,14 @@ export interface ActiveIncident {
   notified: boolean;
   lastNotificationAttemptAt: string | null;
   healthyObservations: number;
+  opening?: Transition;
+  closing?: Transition;
 }
 
 export interface DigestPart {
   id: string;
   message: string;
+  envelope?: Transition;
 }
 
 interface PendingDigest {
@@ -51,10 +55,13 @@ interface StateData {
   expectedContainers: string[];
   history: DayStats[];
   activeIncidents: Record<string, ActiveIncident>;
+  legacyIncidentHistory: { incident: ActiveIncident; capturedAt: string }[];
+  withdrawnIncidents: { incident: ActiveIncident; at: string; reason: string }[];
   lastBootIds: Record<string, string>;
   smartBaselines: Record<string, SmartBaseline>;
   serviceBaselines: Record<string, string>;
   pendingDigest: PendingDigest | null;
+  archivedDigests: PendingDigest[];
 }
 
 export function localDay(d = new Date()): string {
@@ -76,11 +83,7 @@ export class StateStore {
   constructor(path: string) {
     this.path = path;
     if (existsSync(path)) {
-      try {
-        this.data = normalizeState(JSON.parse(readFileSync(path, 'utf8')) as Partial<StateData>);
-      } catch {
-        this.data = emptyState();
-      }
+      this.data = normalizeState(JSON.parse(readFileSync(path, 'utf8')) as Partial<StateData>);
     } else {
       this.data = emptyState();
     }
@@ -88,7 +91,7 @@ export class StateStore {
 
   private persist(): void {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data, null, 2));
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
     renameSync(tmp, this.path);
   }
 
@@ -148,11 +151,28 @@ export class StateStore {
     this.persist();
   }
 
+  resumePendingDigest(): void {
+    const pending = this.data.pendingDigest;
+    if (!pending) return;
+    pending.nextRetryAt = null;
+    pending.blockedReason = null;
+    this.persist();
+  }
+
   completeDigest(): void {
     const pending = this.data.pendingDigest;
     if (!pending) return;
     this.data.history.unshift(pending.stats);
     this.data.history = this.data.history.slice(0, 7);
+    this.data.lastDigestDate = pending.day;
+    this.data.pendingDigest = null;
+    this.persist();
+  }
+
+  archiveDigest(reason: string): void {
+    const pending = this.data.pendingDigest;
+    if (!pending) return;
+    this.data.archivedDigests.push({ ...pending, blockedReason: reason });
     this.data.lastDigestDate = pending.day;
     this.data.pendingDigest = null;
     this.persist();
@@ -171,10 +191,22 @@ export class StateStore {
     this.persist();
   }
 
+  captureLegacyIncident(incident: ActiveIncident, capturedAt: string): void {
+    if (this.data.legacyIncidentHistory.some(row =>
+      row.incident.key === incident.key && row.incident.openedAt === incident.openedAt)) return;
+    this.data.legacyIncidentHistory.push({ incident: structuredClone(incident), capturedAt });
+    this.persist();
+  }
+
   removeIncident(key: string): void {
     if (!(key in this.data.activeIncidents)) return;
     delete this.data.activeIncidents[key];
     this.persist();
+  }
+
+  withdrawIncident(incident: ActiveIncident, reason: 'docker_policy_withdrawn' | 'jellyfin_diagnosis_replaced' = 'docker_policy_withdrawn'): void {
+    this.data.withdrawnIncidents.push({ incident, at: new Date().toISOString(), reason });
+    this.removeIncident(incident.key);
   }
 
   activeIncidentCount(): number {
@@ -218,30 +250,7 @@ export class StateStore {
     return Object.entries(this.data.serviceBaselines).filter(([key]) => key.startsWith(prefix));
   }
 
-  setExpectedContainers(names: string[]): void {
-    this.data.expectedContainers = [...new Set(names)].sort();
-    this.persist();
-  }
-
-  addExpectedContainer(name: string): boolean {
-    if (!this.data.expectedContainers.includes(name)) {
-      this.data.expectedContainers.push(name);
-      this.data.expectedContainers.sort();
-      this.persist();
-      return true;
-    }
-    return false;
-  }
-
-  removeExpectedContainer(name: string): boolean {
-    const i = this.data.expectedContainers.indexOf(name);
-    if (i >= 0) {
-      this.data.expectedContainers.splice(i, 1);
-      this.persist();
-      return true;
-    }
-    return false;
-  }
+  // La lista heredada se conserva sólo como entrada de migración, nunca se aprende de Docker.
 }
 
 function normalizeState(raw: Partial<StateData>): StateData {
@@ -253,10 +262,13 @@ function normalizeState(raw: Partial<StateData>): StateData {
       : [],
     history: Array.isArray(raw.history) ? raw.history.map(normalizeDay) : [],
     activeIncidents: normalizeIncidents(raw.activeIncidents),
+    legacyIncidentHistory: raw.legacyIncidentHistory ?? [],
+    withdrawnIncidents: raw.withdrawnIncidents ?? [],
     lastBootIds: normalizeStringMap(raw.lastBootIds),
     smartBaselines: normalizeSmartBaselines(raw.smartBaselines),
     serviceBaselines: normalizeStringMap(raw.serviceBaselines),
     pendingDigest: normalizePendingDigest(raw.pendingDigest),
+    archivedDigests: (raw.archivedDigests ?? []).map(normalizePendingDigest).filter(p => p !== null),
   };
 }
 
@@ -276,7 +288,7 @@ function normalizeDay(raw?: Partial<DayStats>): DayStats {
 function emptyState(): StateData {
   return {
     today: emptyDay(), lastDigestDate: '', expectedContainers: [], history: [],
-    activeIncidents: {}, lastBootIds: {}, smartBaselines: {}, serviceBaselines: {}, pendingDigest: null,
+    activeIncidents: {}, legacyIncidentHistory: [], withdrawnIncidents: [], lastBootIds: {}, smartBaselines: {}, serviceBaselines: {}, pendingDigest: null, archivedDigests: [],
   };
 }
 
@@ -303,6 +315,7 @@ function normalizeIncidents(raw: unknown): Record<string, ActiveIncident> {
       lastNotificationAttemptAt: typeof v.lastNotificationAttemptAt === 'string'
         ? v.lastNotificationAttemptAt : null,
       healthyObservations: Number(v.healthyObservations ?? 0),
+      opening: v.opening, closing: v.closing,
     };
   }
   return result;

@@ -5,6 +5,8 @@ import type { Dispatcher } from '../dispatcher.js';
 import type { HealthRegistry } from '../health.js';
 import type { IncidentManager, MonitorMode } from '../incidents.js';
 import type { StateStore } from '../state.js';
+import { COVERAGE_KEY, accessAction, accessIssue, detail, fresh, probeJson, publicInfo, readCoverage,
+  reading, sessionList, type Coverage, type JellyfinSession, type Result } from './jellyfin-coverage.js';
 
 const execFileAsync = promisify(execFile);
 const SESSION_PREFIX = 'jellyfin.session.';
@@ -20,16 +22,10 @@ export interface JellyfinMonitorConfig {
   intervalMs: number;
 }
 
-interface JellyfinSession {
-  Id?: string;
-  UserName?: string;
-  DeviceName?: string;
-  RemoteEndPoint?: string;
-  NowPlayingItem?: {
-    Name?: string;
-    SeriesName?: string;
-    AlbumArtist?: string;
-  };
+export function configuredJellyfin(config: { hostMonitorMode: MonitorMode; jellyfinUrl: string;
+  jellyfinApiKey: string; jellyfinCheckMs: number }): JellyfinMonitorConfig | undefined {
+  if (config.hostMonitorMode === 'off' || !config.jellyfinUrl.trim()) return;
+  return { url: config.jellyfinUrl.trim().replace(/\/+$/, ''), apiKey: config.jellyfinApiKey, intervalMs: config.jellyfinCheckMs };
 }
 
 interface StoredSession {
@@ -46,6 +42,8 @@ type LocateIp = (ip: string) => Promise<string>;
 export class JellyfinMonitor {
   private timer?: NodeJS.Timeout;
   private running = false;
+  private sampled = false;
+  private controller = new AbortController();
   // Solo se conserva en memoria: permite detectar cambios sin persistir IPs.
   private sessionIps = new Map<string, string>();
 
@@ -59,12 +57,19 @@ export class JellyfinMonitor {
     private log: Logger,
     private fetchFn: FetchLike = fetch,
     private locateIp: LocateIp = () => Promise.resolve('ubicacion no disponible'),
+    private now: () => Date = () => new Date(),
   ) {
+    if (!Number.isInteger(config.intervalMs) || config.intervalMs < 1000 || config.intervalMs > 2_147_483_647) {
+      throw new Error('JELLYFIN_CHECK_MS debe ser un intervalo válido de al menos un segundo');
+    }
     health.register('jellyfin');
+    health.register('jellyfin-sessions');
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.timer || this.mode === 'off') return;
+    this.controller = new AbortController();
+    this.sampled = false;
     void this.tick();
     this.timer = setInterval(() => void this.tick(), this.config.intervalMs);
   }
@@ -72,46 +77,106 @@ export class JellyfinMonitor {
   stop(): void {
     clearInterval(this.timer);
     this.timer = undefined;
+    this.controller.abort();
+    this.health.disconnected('jellyfin', 'monitor detenido');
+    this.health.disconnected('jellyfin-sessions', 'monitor detenido');
   }
 
   async tick(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.mode === 'off' || this.controller.signal.aborted) return;
     this.running = true;
+    const signal = this.controller.signal;
     try {
-      const sessions = await this.fetchSessions();
-      await this.consume(sessions);
-      this.health.connected('jellyfin');
-    } catch (err) {
-      this.health.disconnected('jellyfin', 'consulta Jellyfin fallida');
-      this.log.warn({ err: String(err) }, 'consulta Jellyfin falló');
-      await this.incidents.observe({
-        key: 'jellyfin.monitor', severity: 'warning', message: 'JELLYFIN: no se pudo consultar la API',
-      });
+      const key = this.config.apiKey.trim();
+      const [pub, sessions] = await Promise.all([
+        probeJson(this.config.url + '/System/Info/Public', publicInfo, this.fetchFn, signal, 64 * 1024),
+        key ? probeJson(this.config.url + '/Sessions', sessionList, this.fetchFn, signal, 8 * 1024 * 1024, key)
+          : Promise.resolve<Result<JellyfinSession[]>>({ ok: false, error: { kind: 'missing_key' } }),
+      ]);
+      if (signal.aborted) return;
+      const now = this.now(), at = now.toISOString();
+      const prev = readCoverage(this.state.getServiceBaseline(COVERAGE_KEY));
+      const contiguous = !!prev && this.sampled && fresh(prev, now);
+      if (!contiguous) {
+        for (const id of ['jellyfin.public', 'jellyfin.access', 'jellyfin.monitor']) this.incidents.breakHealthyStreak(id);
+      }
+      const current: Coverage = { checkedAt: at, intervalMs: this.config.intervalMs,
+        publicApi: reading(pub, at, prev?.publicApi), sessions: reading(sessions, at, prev?.sessions) };
+      this.state.setServiceBaseline(COVERAGE_KEY, JSON.stringify(current));
+      if (prev?.publicApi.kind !== current.publicApi.kind || prev.publicApi.status !== current.publicApi.status ||
+          prev.sessions.kind !== current.sessions.kind || prev.sessions.status !== current.sessions.status) {
+        const evidence = { publicApi: detail(current.publicApi), sessions: detail(current.sessions), checkedAt: at };
+        if (pub.ok && sessions.ok) this.log.info(evidence, 'Jellyfin: cobertura verificada');
+        else this.log.warn(evidence, 'Jellyfin: cambió la cobertura');
+      }
+      this.sampled = true;
+      if (pub.ok) this.health.connected('jellyfin', at);
+      else this.health.disconnected('jellyfin', detail(current.publicApi), at);
+      if (sessions.ok) this.health.connected('jellyfin-sessions', at);
+      else this.health.disconnected('jellyfin-sessions', detail(current.sessions), at);
+      await this.observeCoverage(current, contiguous ? prev : undefined);
+      if (signal.aborted || !sessions.ok) return;
+      const rebase = !contiguous || prev?.sessions.kind !== 'ok';
+      if (rebase) this.sessionIps.clear();
+      await this.consume(sessions.data, rebase, signal);
+    } catch {
+      if (!signal.aborted) {
+        this.health.disconnected('jellyfin-sessions', 'fallo local al procesar la muestra');
+        this.log.warn({}, 'Jellyfin: error local de procesamiento o persistencia');
+      }
     } finally {
       this.running = false;
     }
   }
 
-  private async fetchSessions(): Promise<JellyfinSession[]> {
-    const response = await this.fetchFn(`${this.config.url}/Sessions`, {
-      headers: { 'X-Emby-Token': this.config.apiKey },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error(`Jellyfin HTTP ${response.status}`);
-    const value = await response.json();
-    if (!Array.isArray(value)) throw new Error('respuesta Jellyfin Sessions inválida');
-    return value as JellyfinSession[];
+  private async observeCoverage(c: Coverage, prev?: Coverage): Promise<void> {
+    const pub = c.publicApi, sessions = c.sessions;
+    const valid = (key: string, message: string) => this.incidents.observe({ key, severity: 'ok', message });
+    const warn = (key: string, message: string) => this.incidents.observe({ key, severity: 'warning', message });
+    const pending: Promise<void>[] = [];
+    if (pub.kind === 'ok') pending.push(valid('jellyfin.public', 'JELLYFIN: API pública verificada'));
+    else if ((prev && prev.publicApi.kind !== 'ok') || this.state.getIncident('jellyfin.public')) {
+      pending.push(warn('jellyfin.public', 'JELLYFIN: API pública no verificable: ' + detail(pub) +
+        (sessions.kind === 'ok' ? '; la lectura de sesiones funciona' : '; revisar servicio, proxy y red desde Atalaya')));
+    }
+    if (sessions.kind === 'ok') {
+      pending.push(valid('jellyfin.access', 'JELLYFIN: acceso a sesiones autorizado'),
+        valid('jellyfin.monitor', 'JELLYFIN: lectura de sesiones operativa'));
+    } else if (accessIssue(sessions)) {
+      this.incidents.breakHealthyStreak('jellyfin.monitor');
+      pending.push(warn('jellyfin.access', 'JELLYFIN: ' + (pub.kind === 'ok' ? 'API pública operativa; ' : '') +
+        'sesiones sin observar: ' + detail(sessions) + '; ' + accessAction(sessions)));
+    } else {
+      this.incidents.breakHealthyStreak('jellyfin.access');
+      // Si ambas sondas fallan no abrir una segunda alerta técnica por el mismo intervalo ciego.
+      if (pub.kind === 'ok' && ((prev?.publicApi.kind === 'ok' && prev.sessions.kind !== 'ok' &&
+          !accessIssue(prev.sessions)) || this.state.getIncident('jellyfin.monitor'))) {
+        pending.push(warn('jellyfin.monitor', 'JELLYFIN: API pública operativa; sesiones sin observar: ' +
+          detail(sessions) + '; revisar API y proxy'));
+      } else this.incidents.breakHealthyStreak('jellyfin.monitor');
+    }
+    await Promise.all(pending);
+    // Una alerta genérica heredada no es un segundo fallo ni acredita la causa histórica.
+    if (this.mode === 'live' && pub.kind === 'ok' && accessIssue(sessions) && this.state.getIncident('jellyfin.access')?.notified) {
+      const old = this.state.getIncident('jellyfin.monitor');
+      if (old && !old.closing && old.message === 'JELLYFIN: no se pudo consultar la API') {
+        if (old.opening) this.dispatcher.withdraw(old.opening.episode_id);
+        this.state.withdrawIncident(old, 'jellyfin_diagnosis_replaced');
+      }
+    }
   }
 
-  private async consume(sessions: JellyfinSession[]): Promise<void> {
-    const initial = this.state.getServiceBaseline('jellyfin.initialized') !== '1';
+  private async consume(sessions: JellyfinSession[], rebase: boolean, signal: AbortSignal): Promise<void> {
+    const initial = rebase || this.state.getServiceBaseline('jellyfin.initialized') !== '1';
     const seen = new Set<string>();
     for (const session of sessions) {
+      if (signal.aborted) return;
       if (!session.Id) continue;
       const key = `${SESSION_PREFIX}${safeKey(session.Id)}`;
       seen.add(key);
       const previous = decodeSession(this.state.getServiceBaseline(key));
       const current = await this.toStoredSession(key, session, previous);
+      if (signal.aborted) return;
       if (!initial && !previous) {
         await this.emitActivity('jellyfin.session-new', `jellyfin:session:${safeKey(session.Id)}`, connectionMessage(current));
       } else if (!initial && previous && current.media && current.media !== previous.media) {
@@ -123,6 +188,7 @@ export class JellyfinMonitor {
       }
       this.state.setServiceBaseline(key, JSON.stringify(current));
     }
+    if (signal.aborted) return;
     for (const [key] of this.state.serviceBaselineEntries(SESSION_PREFIX)) {
       if (!seen.has(key)) {
         this.state.removeServiceBaseline(key);
@@ -130,11 +196,10 @@ export class JellyfinMonitor {
       }
     }
     this.state.setServiceBaseline('jellyfin.initialized', '1');
-    await this.incidents.observe({ key: 'jellyfin.monitor', severity: 'ok', message: 'JELLYFIN: API operativa' });
   }
 
   private async toStoredSession(key: string, session: JellyfinSession, previous?: StoredSession): Promise<StoredSession> {
-    const ip = remoteIp(session.RemoteEndPoint);
+    const ip = remoteIp(session.RemoteEndPoint ?? undefined);
     let location = 'ubicacion no disponible';
     const previousIp = this.sessionIps.get(key);
     if (!ip) {
@@ -152,11 +217,12 @@ export class JellyfinMonitor {
       }
       this.sessionIps.set(key, ip);
     }
+    const media = mediaLabel(session.NowPlayingItem).trim();
     return {
       user: compact(session.UserName ?? 'usuario desconocido', 36),
       device: compact(session.DeviceName ?? 'dispositivo desconocido', 30),
       location: compact(location, 42),
-      media: compact(mediaLabel(session.NowPlayingItem), 62),
+      media: media ? compact(media, 62) : '',
     };
   }
 
