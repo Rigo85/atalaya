@@ -23,7 +23,7 @@ export interface ContainerLogMonitorConfig {
   matchesError: (line: string) => boolean;
 }
 
-type LogReader = (container: string, since: Date) => Promise<string[]>;
+type LogReader = (container: string, since: Date, until: Date) => Promise<string[]>;
 
 /** Cuenta patrones de error recientes sin persistir ni exponer contenido de logs. */
 export class ContainerLogMonitor {
@@ -59,10 +59,20 @@ export class ContainerLogMonitor {
     try {
       const now = this.now();
       const cursor = this.state.getServiceBaseline(this.cfg.stateKey);
-      const initial = !cursor;
-      const since = cursor ? new Date(cursor) : new Date(now.getTime() - this.cfg.intervalMs);
-      const lines = await this.readLogs(this.cfg.container, since);
+      const end = now.getTime();
+      const previous = cursor ? Date.parse(cursor) : NaN;
+      if (previous === end) return;
+      const initial = !Number.isFinite(previous) || previous > end;
+      // A missed poll is tolerable; a long outage is a coverage gap, not a burst of new errors.
+      const gap = !!cursor && (initial || end - previous > 2 * this.cfg.intervalMs);
+      const since = new Date(initial || gap ? end - this.cfg.intervalMs : previous);
+      if (gap) {
+        this.incidents.breakHealthyStreak(this.cfg.incidentKey);
+        this.incidents.breakHealthyStreak(`${this.cfg.incidentKey}.reader`);
+      }
+      const lines = await this.readLogs(this.cfg.container, since, now);
       this.state.setServiceBaseline(this.cfg.stateKey, now.toISOString());
+      if (gap) this.state.incrInfo(`${this.cfg.tag}.log-gap`);
       this.health.connected(this.cfg.adapter);
       await this.incidents.observe({
         key: `${this.cfg.incidentKey}.reader`, severity: 'ok',
@@ -77,9 +87,10 @@ export class ContainerLogMonitor {
       await this.incidents.observe({
         key: this.cfg.incidentKey,
         severity: errors >= this.cfg.errorThreshold ? 'warning' : 'ok',
-        message: `${this.cfg.serviceLabel}: ${errors} errores de aplicacion en el ultimo intervalo`,
+        message: `${this.cfg.serviceLabel}: ${errors} errores de aplicacion en los ultimos ${Math.ceil((end - since.getTime()) / 1000)} s`,
       });
     } catch {
+      this.incidents.breakHealthyStreak(this.cfg.incidentKey);
       this.health.disconnected(this.cfg.adapter, 'lectura de logs fallida');
       this.log.warn({ container: this.cfg.container }, 'lectura de logs del servicio falló');
       await this.incidents.observe({
@@ -92,12 +103,23 @@ export class ContainerLogMonitor {
   }
 }
 
-async function dockerLogLines(container: string, since: Date): Promise<string[]> {
+async function dockerLogLines(container: string, since: Date, until: Date): Promise<string[]> {
   const { stdout, stderr } = await execFileAsync(
-    'docker', ['logs', '--timestamps', '--since', since.toISOString(), container],
+    'docker', ['logs', '--timestamps', '--since', since.toISOString(), '--until', until.toISOString(), container],
     { timeout: 10_000, maxBuffer: 512 * 1024 },
   );
-  return `${stdout}\n${stderr}`.split(/\r?\n/).filter(Boolean);
+  return windowLogLines(`${stdout}\n${stderr}`, since, until);
+}
+
+// Docker may include the end timestamp. Count a boundary line only in the next poll.
+export function windowLogLines(text: string, since: Date, until: Date): string[] {
+  return text.split(/\r?\n/).filter(line => {
+    if (!line) return false;
+    const firstSpace = line.indexOf(' ');
+    const at = firstSpace > 0 ? Date.parse(line.slice(0, firstSpace)) : NaN;
+    if (!Number.isFinite(at)) throw Error('linea Docker sin fecha verificable');
+    return at >= since.getTime() && at < until.getTime();
+  });
 }
 
 export function aonsokuLogError(line: string): boolean {

@@ -4,7 +4,7 @@ import { DockerWatcher, type DockerEventMsg } from '../src/adapters/docker-event
 import { DockerCatalog } from '../src/docker-catalog.js';
 import { Pm2Watcher, type Pm2Like } from '../src/adapters/pm2-bus.js';
 import { StaticWebMonitor } from '../src/adapters/static-web-monitor.js';
-import { ContainerLogMonitor, aonsokuLogError, navidromeLogError } from '../src/adapters/container-log-monitor.js';
+import { ContainerLogMonitor, aonsokuLogError, navidromeLogError, windowLogLines } from '../src/adapters/container-log-monitor.js';
 import { activityFailureReason, NavidromeMonitor } from '../src/adapters/navidrome-monitor.js';
 import { HealthRegistry } from '../src/health.js';
 import { IncidentManager } from '../src/incidents.js';
@@ -171,6 +171,49 @@ describe('StaticWebMonitor', () => {
 });
 
 describe('ContainerLogMonitor', () => {
+  it.each([
+    ['navidrome', 'navidrome-logs', 'level=error', navidromeLogError],
+    ['aonsoku', 'aonsoku-logs', '[error]', aonsokuLogError],
+  ] as const)('tras una pausa %s no alerta por historia ni pierde errores actuales', async (tag, adapter, message, matchesError) => {
+    const { dispatcher, sent, state } = makeDispatcher();
+    let end = Date.parse('2026-07-15T12:00:00Z');
+    const now = () => new Date(end), cursor = tag + '.logs.cursor';
+    const incidents = new IncidentManager(state, dispatcher, 'live', silentLog, now);
+    const oldEnd = new Date(end - 3 * 3600_000).toISOString();
+    state.setServiceBaseline(cursor, oldEnd);
+    let text = Array(14).fill('2026-07-15T10:35:00Z ' + message).join('\n');
+    const read = vi.fn(async (_:string, since:Date, until:Date) => windowLogLines(text, since, until));
+    const monitor = new ContainerLogMonitor({
+      container:tag, adapter, stateKey:cursor, tag, incidentKey:tag+'.logs', serviceLabel:tag,
+      intervalMs:60_000, errorThreshold:3, matchesError,
+    }, incidents,state,new HealthRegistry(),silentLog,read,now);
+    await monitor.tick();
+    expect(read).toHaveBeenLastCalledWith(tag,new Date(end-60_000),now());
+    expect(state.data.today.info[tag+'.log-gap']).toBe(1);
+    expect(sent).toHaveLength(0);
+    state.setServiceBaseline(cursor, oldEnd);
+    text += '\n' + Array(3).fill('2026-07-15T11:59:55Z ' + message).join('\n');
+    await monitor.tick();
+    expect(sent.map(t=>t.message)).toEqual([expect.stringContaining('3 errores')]);
+    end += 60_000;
+    await monitor.tick();
+    expect(state.getIncident(tag+'.logs')?.healthyObservations).toBe(1);
+    end += 3 * 3600_000;
+    await monitor.tick();
+    await monitor.tick();
+    expect(state.getIncident(tag+'.logs')?.healthyObservations).toBe(1);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('asigna el limite exacto a una unica lectura y no acepta lineas sin hora', () => {
+    const a = new Date('2026-07-15T12:00:00Z'), b = new Date(+a+60_000), c = new Date(+b+60_000);
+    const first = '2026-07-15T12:00:59.999999999Z level=error';
+    const next = '2026-07-15T12:01:00.000000000Z level=error';
+    expect(windowLogLines(first+'\n'+next,a,b)).toEqual([first]);
+    expect(windowLogLines(first+'\n'+next,b,c)).toEqual([next]);
+    expect(()=>windowLogLines('sin fecha',a,b)).toThrow();
+  });
+
   it('usa baseline sin SMS y avisa solo cuando el umbral se supera', async () => {
     const { dispatcher, sent, state } = makeDispatcher();
     const now = { value: new Date('2026-07-15T10:00:00Z') };
@@ -197,7 +240,9 @@ describe('ContainerLogMonitor', () => {
 
   it('cierra el incidente del lector despues de dos lecturas sanas', async () => {
     const { dispatcher, sent, state } = makeDispatcher();
-    const incidents = new IncidentManager(state, dispatcher, 'live', silentLog);
+    let time = Date.parse('2026-07-15T10:00:00Z');
+    const now = () => new Date(time);
+    const incidents = new IncidentManager(state, dispatcher, 'live', silentLog, now);
     let failing = true;
     const monitor = new ContainerLogMonitor({
       container: 'navidrome', adapter: 'navidrome-logs', stateKey: 'test.reader.cursor', tag: 'navidrome',
@@ -206,15 +251,17 @@ describe('ContainerLogMonitor', () => {
     }, incidents, state, new HealthRegistry(), silentLog, async () => {
       if (failing) throw new Error('docker logs no disponible');
       return [];
-    });
+    }, now);
 
     await monitor.tick();
     expect(state.getIncident('navidrome.logs.reader')).toBeDefined();
     expect(sent).toHaveLength(1);
 
     failing = false;
+    time += 60_000;
     await monitor.tick();
     expect(state.getIncident('navidrome.logs.reader')?.healthyObservations).toBe(1);
+    time += 60_000;
     await monitor.tick();
     expect(state.getIncident('navidrome.logs.reader')).toBeUndefined();
     expect(sent.at(-1)?.message).toContain('RECUPERADO');

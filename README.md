@@ -70,6 +70,13 @@ con `live` notifican segun su regla.
   configura, valida tambien el endpoint Prometheus protegido sin registrar su ruta ni
   sus credenciales.
 
+Los lectores de logs de Aonsoku y Navidrome no acumulan fallos antiguos para
+abrir un aviso tras una parada larga. Si transcurren mas de dos periodos de
+`SERVICE_LOG_CHECK_MS` entre lecturas, el digest registra un hueco de cobertura
+(`aonsoku.log-gap` o `navidrome.log-gap`) y solo el ultimo periodo cuenta para
+el umbral. Los errores de ese periodo si pueden abrir un aviso. El hueco no
+acredita que el servicio estuvo sano ni elimina sus logs de Docker.
+
 El estado y la bandeja local pueden contener nombres de usuario y títulos de media; son privados y no deben entrar en Git ni en exportaciones públicas. Las notificaciones
 no incluyen IP completa, rutas, tokens ni contenido de archivos.
 
