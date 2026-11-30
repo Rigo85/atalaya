@@ -188,7 +188,9 @@ npm test   # reglas de adapters, dispatcher, digest y contrato con el gateway
 
 Para señales puntuales, únicamente las repeticiones con la misma regla, recurso y texto comparten episodio durante 30 segundos desde la primera. Esta protección no agrupa reinicios de servicios distintos ni sustituye la correlación de un reinicio general.
 
-Atalaya solo publica en `POST /api/v2/transitions`. Un episodio tiene un identificador opaco; apertura y recuperación usan la misma regla y las secuencias 1 y 2. La escalada abre un episodio crítico y cierra el aviso anterior como escalado, no como servicio sano. El Gateway configura la severidad de cada regla; el productor no envía teléfonos, chats, prioridad ni una lista de canales.
+Atalaya envía las notificaciones al Gateway mediante `POST /api/v2/transitions`. Un episodio tiene un identificador opaco; apertura y recuperación usan la misma regla y las secuencias 1 y 2. La escalada abre un episodio crítico y cierra el aviso anterior como escalado, no como servicio sano. El Gateway configura la severidad de cada regla; el productor no envía teléfonos, chats, prioridad ni una lista de canales.
+
+El panel usa un flujo independiente: con `PANEL_PROJECTION_ENABLED=true`, Atalaya publica la última observación de servicios e incidentes en `PUT /api/v2/monitor/snapshot`. El Gateway debe autorizar la clave de Atalaya mediante `MONITOR_WRITER_KEY_ID`. Actualizar el panel no encola avisos ni envía Telegram o SMS; funciona incluso con el Gateway en pausa.
 
 - Reglas de actividad: `atalaya.digest.activity`, `pm2.restart.activity`, `qbit.download-complete.activity`, `jellyfin.{session-new,playback-start}.activity`, `navidrome.{session-new,playback-start}.activity`.
 - Cobertura Jellyfin: `jellyfin.public.warning` (sonda pública), `jellyfin.access.warning` (credencial o permisos) y `jellyfin.monitor.warning` (error técnico al leer sesiones). Autorizar cada regla como advertencia para Telegram; SMS no aplica. Una regla no aprovisionada no entrega por otro canal.
