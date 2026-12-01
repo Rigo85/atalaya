@@ -52,12 +52,20 @@ it('conserva cinco originales; solo abre fallos actuales y no anuncia recuperaci
 it('no confunde errores de contabilidad con consumo cero', () => {
   const at = '2026-01-02T08:34:15-05:00';
   const report = (day: unknown, month: unknown, sampled: unknown = at) => (
-    { day_bytes:day, month_bytes:month, sampled_at:sampled }
+    { day_bytes:day, month_bytes:month, sampled_at:sampled, source:'vnic', through:'2026-01-02T13:00:00Z',
+      day_minutes:480, day_expected:480, month_minutes:1920, month_expected:1920 }
   );
   for (const invalid of [null, report(18,-42), report(18,12), report(null,1), report('0',1),
     report(1.5,20), report(1,2,'invalid'), report(1,2,'2026-01-01')]) {
-    expect(() => parseEgressReport(invalid)).toThrow(EgressDataError);
+    expect(() => parseEgressReport(invalid, Date.parse(at))).toThrow(EgressDataError);
   }
-  expect(parseEgressReport(report(0,0))).toEqual({ dayBytes:0, monthBytes:0, sampledAt:at });
-  expect(parseEgressReport(report(18,45)).monthBytes).toBe(45);
+  const r = report(18,45), now = Date.parse(at);
+  expect(parseEgressReport(report(0,0), now)).toMatchObject({dayBytes:0, monthBytes:0, sampledAt:at});
+  expect(parseEgressReport({...r,month_minutes:1910},now).monthMinutes).toBe(1910);
+  for (const patch of [{source:'agent'}, {through:at}, {day_minutes:481}, {month_expected:1921},
+    {day_minutes:0}, {month_minutes:0}, {day_minutes:479,month_minutes:1920}]) {
+    expect(() => parseEgressReport({...r,...patch},now)).toThrow(EgressDataError);
+  }
+  expect(() => parseEgressReport(r,now+601000)).toThrow(EgressDataError);
+  expect(() => parseEgressReport(r,now-121000)).toThrow(EgressDataError);
 });

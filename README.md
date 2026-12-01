@@ -12,11 +12,13 @@ al [notification-gateway](https://github.com/Rigo85/notification-gateway) median
 | actividad | Telegram y contador en digest (sesión/reproducción relevante) |
 | info | contador local → digest diario |
 
-El **digest diario** (hora configurable) se envía siempre, aunque diga "sin novedades":
-sirve de señal de continuidad. Si no llega, comprobar el monitor, el Gateway y el canal; no demuestra por sí solo que el host haya caído.
-Solo dice "sin novedades" cuando los adapters Docker y PM2 están conectados; en caso
-contrario incluye `DEGRADADO docker`, `DEGRADADO pm2` o ambos. También diferencia eventos
-detectados de notificaciones aceptadas, deduplicadas y rechazadas por el gateway.
+El **resumen diario** (hora configurable) es actividad de **Telegram**, sin SMS, incluso
+cuando enumera críticos abiertos; estos tienen su propio aviso y recuperación. Se prepara
+también sin novedades. Separa incidentes abiertos, eventos desde el resumen anterior,
+admisiones al Gateway (no entregas), última lectura de monitores y muestras pendientes.
+Para el VPS reutiliza la muestra periódica reciente de disco, RAM, CPU, Nginx y WireGuard;
+un fallo de la contabilidad no declara caído el túnel ni oculta esa muestra.
+Su ausencia invita a revisar monitor, Gateway y canal; por sí sola no prueba una caída.
 
 ## Adapters (F1)
 
@@ -106,8 +108,12 @@ permiso `sudo` para esa ruta exacta. Los helpers `atalaya-vps-*` se instalan en 
 clave pública del host monitorizado se restringe con `command=...` y `restrict`: únicamente acepta los
 comandos lógicos `host`, `egress` y `navidrome-clients`, nunca una shell remota.
 
-El helper de egress usa OCI Monitoring con instance principal y entrega únicamente bytes
-del día y del mes calendario en `America/Lima`; no copia una API key OCI al host local.
+El helper de egress consulta `oci_vcn / VnicToNetworkBytes` con instance principal.
+Para una sola VNIC adjunta suma bytes por hora cerrada y comprueba el número de muestras
+minutales del día y mes calendario en `America/Lima`. La medianoche cierra el día anterior.
+Informa el corte y los minutos ausentes; sin muestras no declara cero. El tráfico de salida de
+la interfaz no equivale a tráfico facturable, ni necesariamente a Internet. No se copia una
+API key OCI al host ni se ejecuta un servicio adicional en el VPS.
 
 ### Digest sin pérdida
 

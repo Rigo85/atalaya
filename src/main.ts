@@ -13,7 +13,7 @@ import { Pm2Availability, warningProcesses } from './adapters/pm2-availability.j
 import { HealthRegistry } from './health.js';
 import { MonitorPublisher, projectMonitor } from './monitor-projection.js';
 import { IncidentManager } from './incidents.js';
-import { HostMonitor, LocalHostCollector } from './adapters/host-monitor.js';
+import { HostMonitor, LocalHostCollector, type HostSnapshot } from './adapters/host-monitor.js';
 import { EgressDataError, RemoteVpsClient } from './adapters/remote-vps.js';
 import { CanaryMonitor } from './adapters/canary.js';
 import { BackupMonitor } from './adapters/backup-monitor.js';
@@ -52,10 +52,16 @@ if (config.hostMonitorMode !== 'off' && mounts.length) {
 }
 
 let remoteVps: RemoteVpsClient | undefined;
+let vpsSample: {at: number; value: HostSnapshot} | undefined;
 if (config.hostMonitorMode !== 'off' && config.vpsHost && config.vpsKeyPath) {
   remoteVps = new RemoteVpsClient(config.vpsHost, config.vpsUser, config.vpsPort, config.vpsKeyPath);
+  const collect = remoteVps.collector();
   monitors.push(new HostMonitor(
-    'vps', 'vps', remoteVps.collector(), new Set(['/']), new Set(), config.thresholds,
+    'vps', 'vps', async () => {
+      const value = await collect();
+      vpsSample = {at: Date.now(), value};
+      return value;
+    }, new Set(['/']), new Set(), config.thresholds,
     config.vpsCheckMs, incidents, state, health, log,
   ));
 }
@@ -148,7 +154,9 @@ const digest = new DigestScheduler(
   undefined,
   health,
   async () => {
-    if (!remoteVps) return { activeIncidents: state.activeIncidentCount() };
+    if (!remoteVps) return {};
+    const hostSample = () => vpsSample && health.snapshot().vps?.connected && Date.now() >= vpsSample.at &&
+      Date.now() - vpsSample.at < 2 * config.vpsCheckMs ? vpsSample.value : null;
     let egress;
     try {
       egress = await remoteVps.egress();
@@ -157,14 +165,10 @@ const digest = new DigestScheduler(
         key: 'vps.egress', severity: 'warning', message: err instanceof EgressDataError
           ? 'OCI egress: informe recibido con datos invalidos' : 'OCI egress: no se pudo consultar el informe',
       });
-      return { activeIncidents: state.activeIncidentCount(), egressUnavailable: true };
+      return { vps: hostSample(), egressUnavailable: true };
     }
     await incidents.observe({ key: 'vps.egress', severity: 'ok', message: 'OCI egress disponible' });
-    return {
-      activeIncidents: state.activeIncidentCount(),
-      egressDayBytes: egress.dayBytes,
-      egressMonthBytes: egress.monthBytes,
-    };
+    return { vps: hostSample(), egress };
   },
 );
 const catalog = new DockerCatalog(config.statePath + '.v2.sqlite');

@@ -56,7 +56,7 @@ it('no accede a hosts ajenos, no cae en credenciales implícitas ni conserva tex
 it('el digest muestra el motivo vigente; estado corrupto no genera fecha inventada ni caída del digest',async()=>{
   const h=harness();await h.tick('access');
   const d=new DigestScheduler(fakeGateway().client,h.state,0,silentLog,h.now,h.health);
-  expect(d.compose()).toContain('rechazo el acceso del monitor');
+  expect(d.compose()).toContain('rechazó el acceso del monitor');
   h.state.setServiceBaseline(PG_SAMPLE,JSON.stringify({kind:'ok',checked:Number.MAX_SAFE_INTEGER,lastValid:Number.MAX_SAFE_INTEGER}));
   expect(d.compose()).toContain('sin primera muestra');
 });

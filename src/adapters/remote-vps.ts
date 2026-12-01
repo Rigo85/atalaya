@@ -8,18 +8,33 @@ export interface EgressSnapshot {
   dayBytes: number;
   monthBytes: number;
   sampledAt: string;
+  through: string;
+  dayMinutes: number;
+  dayExpected: number;
+  monthMinutes: number;
+  monthExpected: number;
 }
 
 export class EgressDataError extends Error {}
 
-export function parseEgressReport(value: unknown): EgressSnapshot {
+export function parseEgressReport(value: unknown, now = Date.now()): EgressSnapshot {
   if (!value || typeof value !== 'object') throw new EgressDataError('informe de egress invalido');
   const { day_bytes: dayBytes, month_bytes: monthBytes, sampled_at: sampledAt } = value as Record<string, unknown>;
   if (typeof dayBytes !== 'number' || !Number.isSafeInteger(dayBytes) || dayBytes < 0 ||
       typeof monthBytes !== 'number' || !Number.isSafeInteger(monthBytes) || monthBytes < dayBytes ||
       typeof sampledAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(sampledAt) ||
       !Number.isFinite(Date.parse(sampledAt))) throw new EgressDataError('informe de egress invalido');
-  return { dayBytes, monthBytes, sampledAt };
+  const { source, through, day_minutes:d, day_expected:de, month_minutes:m, month_expected:me } = value as Record<string,unknown>;
+  const nat = (n:unknown):n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  const sampled = Date.parse(sampledAt);
+  if (source !== 'vnic' || typeof through !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:00:00Z$/.test(through) ||
+      Date.parse(through) !== Math.floor(sampled/3_600_000)*3_600_000 || sampled>now+120_000 || now-sampled>600_000 ||
+      !nat(d)||!nat(de)||!nat(m)||!nat(me)||d>de||m>me||m<d||m===0||m-d>me-de||(!d&&dayBytes!==0))
+    throw new EgressDataError('cobertura de egress invalida');
+  const local = new Intl.DateTimeFormat('en-GB',{timeZone:'America/Lima',day:'numeric',hour:'2-digit',hourCycle:'h23'}).formatToParts(sampled);
+  const part=(type:string)=>Number(local.find(p=>p.type===type)?.value);
+  if(de!==60*part('hour') || me!==de+(part('day')-1)*1440) throw new EgressDataError('periodo de egress invalido');
+  return { dayBytes, monthBytes, sampledAt, through, dayMinutes:d, dayExpected:de, monthMinutes:m, monthExpected:me };
 }
 
 export interface NavidromeClientRecord {

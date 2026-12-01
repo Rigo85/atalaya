@@ -1,5 +1,7 @@
 import type { GatewayClient } from './gateway.js';
-import { transition } from './transitions.js';
+import { incidentRule, transition } from './transitions.js';
+import type { EgressSnapshot } from './adapters/remote-vps.js';
+import type { HostSnapshot } from './adapters/host-monitor.js';
 import { localDay, type DayStats, type DigestPart, type StateStore } from './state.js';
 import type { HealthRegistry } from './health.js';
 import { COVERAGE_KEY, coverageReminder, readCoverage } from './adapters/jellyfin-coverage.js';
@@ -11,9 +13,8 @@ interface Logger {
 }
 
 export interface HostDigestData {
-  activeIncidents?: number;
-  egressDayBytes?: number;
-  egressMonthBytes?: number;
+  vps?: HostSnapshot | null;
+  egress?: EgressSnapshot;
   egressUnavailable?: boolean;
 }
 
@@ -124,29 +125,48 @@ export class DigestScheduler {
     const now = this.now();
     const date = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}`;
     const core = coreTokens(stats, this.health);
+    const open = Object.values(this.state.data.activeIncidents);
+    core.unshift(`Incidentes abiertos: ${open.length}`);
+    const groups = new Map<string, number>();
+    for (const incident of open) {
+      const level = incident.severity === 'critical' ? 'Crítico' : 'Aviso';
+      const [host, metric] = incident.key.split('.');
+      const disk = metric === 'space' && /^(local|vps)$/.test(host!) &&
+        /^HOST (?:local|vps): (\/|\/media\/[A-Za-z0-9_-]{1,32}) (\d+)% usado, (\d+(?:\.\d+)?)GiB libres$/.exec(incident.message);
+      const family = incidentRule(incident.key, incident.severity).split('.')[0];
+      const known: Record<string,string> = {host:'Host', docker:'Docker', pm2:'PM2', smart:'SMART', jellyfin:'Jellyfin',
+        navidrome:'Navidrome', qbit:'qBittorrent', gluetun:'Gluetun', aonsoku:'Aonsoku', katu:'Katu PostgreSQL',
+        backup:'Respaldos', edge:'Acceso público', certificate:'Certificados', 'certificate-probe':'Sonda de certificados', canary:'Canario', zfs:'ZFS'};
+      const label = disk ? `${host === 'local' ? 'Bluetv' : 'VPS'} ${disk[1]}: ${disk[2]}% usado, ${disk[3]} GiB libres` :
+        incident.key === 'vps.egress' ? 'Medición de tráfico OCI' + (hostData?.egress ? ' (lectura válida; recuperación en verificación)' : '') :
+        family && Object.hasOwn(known, family) ? known[family] : 'Otro monitor';
+      const key = `• ${level} · ${label}`;
+      groups.set(key, (groups.get(key) ?? 0) + 1);
+    }
+    core.splice(1, 0, ...[...groups].sort(([a], [b]) => Number(b.startsWith('• Crítico')) - Number(a.startsWith('• Crítico')) || a.localeCompare(b))
+      .map(([label, n]) => n > 1 ? `${label} (×${n})` : label));
     if (this.health?.has('jellyfin-sessions')) {
       const observation = readCoverage(this.state.getServiceBaseline(COVERAGE_KEY));
       const reminder = observation ? coverageReminder(observation, now) : 'JELLYFIN: sin primera muestra de cobertura';
       if (reminder) {
-        if (core[0] === 'sin novedades') core.shift();
         core.push(reminder);
       }
     }
     if (this.health?.has('katu-postgres')) {
       const reminder = katuReminder(this.state, now);
       if (reminder) {
-        if (core[0] === 'sin novedades') core.shift();
         core.push(reminder);
       }
     }
     const hosts = hostTokens(hostData);
-    const combined = render(`Atalaya ${date}:`, [...core, ...hosts]);
+    const title = `Atalaya · Resumen diario · ${date}`;
+    const combined = render(title, [...core, ...hosts]);
     if (combined.length <= DIGEST_MAX_CHARS) return [{ id: 'main', message: combined }];
 
     return [
-      ...pack(`Atalaya ${date}:`, core, 'core'),
-      ...pack(`Hosts ${date}:`, hosts, 'hosts'),
-    ].filter((part) => part.message.length > part.message.indexOf(':') + 1);
+      ...pack(title, core, 'core'),
+      ...pack(title, hosts, 'hosts'),
+    ];
   }
 
   private async safeHostData(): Promise<HostDigestData> {
@@ -154,7 +174,7 @@ export class DigestScheduler {
       return await this.hostDataProvider!();
     } catch (err) {
       this.log.error({ err: String(err) }, 'no se pudo obtener contexto host del digest');
-      return { activeIncidents: this.state.activeIncidentCount(), egressUnavailable: true };
+      return { egressUnavailable: true };
     }
   }
 }
@@ -169,36 +189,61 @@ function isTransientAdmissionReason(reason: string): boolean {
 
 function coreTokens(stats: DayStats, health?: HealthRegistry): string[] {
   const parts: string[] = [];
-  const degraded = health?.degraded() ?? [];
-  if (degraded.length) parts.push(`DEGRADADO ${degraded.join('+')}`);
-  if (stats.critical > 0) parts.push(`${stats.critical} critico${stats.critical > 1 ? 's' : ''}`);
-  if (stats.warning > 0) parts.push(`${stats.warning} aviso${stats.warning > 1 ? 's' : ''}`);
-  if (stats.recovery > 0) parts.push(`${stats.recovery} recuperado${stats.recovery > 1 ? 's' : ''}`);
-  if (stats.accepted > 0) parts.push(`${stats.accepted} aceptado${stats.accepted > 1 ? 's' : ''}`);
-  if (stats.deduplicated > 0) parts.push(`${stats.deduplicated} dedup`);
-  if (stats.rejected > 0) parts.push(`${stats.rejected} rechazado${stats.rejected > 1 ? 's' : ''}`);
+  const count = (n:number, one:string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+  parts.push('Desde el último resumen: ' + [count(stats.critical,'crítico'),count(stats.warning,'aviso'),
+    count(stats.recovery,'recuperación','recuperaciones')].join(' · '));
+  parts.push('Admisión al Gateway: ' + [count(stats.accepted,'aceptada'),count(stats.deduplicated,'duplicada'),
+    count(stats.rejected,'rechazada')].join(' · '));
+  if (health) {
+    const rows = Object.entries(health.snapshot());
+    const failed = rows.filter(([,h]) => h.checkedAt && !h.connected).map(([name]) => name);
+    const pending = rows.filter(([,h]) => !h.checkedAt).map(([name]) => name);
+    parts.push(`Monitores con última lectura correcta: ${rows.length - failed.length - pending.length}/${rows.length}`);
+    if (failed.length) parts.push(`Lectura fallida: ${failed.join(', ')}`);
+    if (pending.length) parts.push(`Sin primera muestra: ${pending.join(', ')}`);
+  }
+  if (Object.keys(stats.info).length) parts.push('Actividad observada:');
   parts.push(...Object.entries(stats.info)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([tag, count]) => `${tag} x${count}`));
-  return parts.length ? parts : ['sin novedades'];
+    .map(([tag, count]) => `• ${tag === 'qbit.download-complete-historical' ? 'Descargas terminadas hace una hora o más (solo conteo)' : tag}: ${count}`));
+  return parts;
 }
 
 function hostTokens(data?: HostDigestData): string[] {
   if (!data) return [];
-  const parts: string[] = [];
-  if ((data.activeIncidents ?? 0) > 0) parts.push(`hosts ${data.activeIncidents} activos`);
-  if (data.egressUnavailable) parts.push('OCI egress sin datos');
-  else if (data.egressDayBytes !== undefined && data.egressMonthBytes !== undefined) {
-    parts.push(`OCI hoy ${formatBytes(data.egressDayBytes)}, mes ${formatBytes(data.egressMonthBytes)}`);
+  const vps = data.vps, parts: string[] = [];
+  if (vps === null) parts.push('VPS OCI: sin muestra reciente del host.');
+  if (vps) {
+    const pct = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+      ? Math.round(value) + '%' : 'sin dato';
+    const root = Array.isArray(vps.filesystems) ? vps.filesystems.find(f => f?.path === '/' && f.present === true) : undefined;
+    parts.push(`VPS OCI · última muestra: disco usado ${pct(root?.usedPct)} · RAM disponible ${pct(vps.memoryAvailablePct)} · CPU usada ${pct(vps.cpuPct)}`);
+    const s = vps.services;
+    const active = (b?:boolean) => b === true ? 'activo' : b === false ? 'inactivo' : 'sin dato';
+    const age = s?.wireguardHandshakeAgeS;
+    const wg = s?.wireguardPresent === false ? 'interfaz ausente' : s?.wireguardPresent !== true ? 'sin dato' :
+      typeof age === 'number' && Number.isSafeInteger(age) && age >= 0 ? `último handshake hace ${age} s` : 'sin handshake medido';
+    parts.push(`Nginx ${active(s?.nginxActive)} · WireGuard: ${wg}`);
   }
-  return parts;
+  if (data.egressUnavailable) return [...parts, 'Salida de red OCI: sin medición válida; no equivale a cero.'];
+  const e = data.egress;
+  if (!e) return parts;
+  const cutoff = new Intl.DateTimeFormat('es-PE', {timeZone:'America/Lima', hour:'2-digit', minute:'2-digit', hourCycle:'h23'}).format(new Date(e.through));
+  const line = (title:string, bytes:number, minutes:number, expected:number) => {
+    if (!expected) return title + ': aún no hay horas cerradas';
+    if (!minutes) return title + ': sin muestras';
+    const coverage = minutes === expected ? 'cobertura completa' : `parcial: faltan ${expected-minutes} min`;
+    return `${title}: ${formatBytes(bytes)} (${coverage})`;
+  };
+  return [...parts, `Salida de red OCI · hasta ${cutoff} Lima`, line('Hoy',e.dayBytes,e.dayMinutes,e.dayExpected),
+    line('Mes en curso',e.monthBytes,e.monthMinutes,e.monthExpected), 'Tráfico de la interfaz; no es consumo facturable.'];
 }
 
 function pack(prefix: string, tokens: string[], idPrefix: string): DigestPart[] {
   if (!tokens.length) return [];
   const parts: DigestPart[] = [];
   let current: string[] = [];
-  for (const raw of tokens.flatMap((token) => splitLongToken(toAscii(token), DIGEST_MAX_CHARS - prefix.length - 2))) {
+  for (const raw of tokens.flatMap((token) => splitLongToken(token, DIGEST_MAX_CHARS - prefix.length - 2))) {
     const candidate = render(prefix, [...current, raw]);
     if (candidate.length <= DIGEST_MAX_CHARS) {
       current.push(raw);
@@ -212,7 +257,7 @@ function pack(prefix: string, tokens: string[], idPrefix: string): DigestPart[] 
 }
 
 function render(prefix: string, tokens: string[]): string {
-  return `${toAscii(prefix)} ${tokens.map(toAscii).join(', ')}`;
+  return [prefix, ...tokens].join('\n');
 }
 
 function splitLongToken(token: string, max: number): string[] {
@@ -229,12 +274,8 @@ function splitLongToken(token: string, max: number): string[] {
   return result;
 }
 
-function toAscii(value: string): string {
-  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, '?');
-}
-
 function formatBytes(bytes: number): string {
-  const gib = bytes / 1024 ** 3;
-  if (gib >= 1024) return `${(gib / 1024).toFixed(2)}TB`;
-  return `${gib.toFixed(gib >= 10 ? 1 : 2)}GB`;
+  const units = ['B','KiB','MiB','GiB','TiB','PiB'];
+  const i = bytes > 0 ? Math.min(units.length-1, Math.floor(Math.log2(bytes)/10)) : 0;
+  return `${(bytes / 1024 ** i).toLocaleString('es-PE',{maximumFractionDigits:2})} ${units[i]}`;
 }

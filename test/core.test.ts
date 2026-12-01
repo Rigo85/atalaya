@@ -55,7 +55,7 @@ describe('DigestScheduler', () => {
   it('compose: sin novedades y con contadores', async () => {
     const now = new Date('2026-07-12T21:01:00');
     const { digest, state } = makeDigest(21, now);
-    expect(digest.compose()).toBe('Atalaya 12/07: sin novedades');
+    expect(digest.compose()).toContain('Resumen diario · 12/07\nIncidentes abiertos: 0');
 
     state.incrAlert('critical');
     state.incrAlert('warning');
@@ -64,11 +64,10 @@ describe('DigestScheduler', () => {
     state.incrInfo('docker.stop');
     state.incrInfo('pm2.stop');
     const msg = digest.compose();
-    expect(msg).toContain('1 critico');
+    expect(msg).toContain('1 crítico');
     expect(msg).toContain('2 avisos');
-    expect(msg).toContain('docker.stop x2');
-    expect(msg.length).toBeLessThanOrEqual(160);
-    expect(/^[\x20-\x7E]+$/.test(msg)).toBe(true); // ASCII puro (GSM-7)
+    expect(msg).toContain('docker.stop: 2');
+    expect(msg).toContain('Admisión al Gateway:');
   });
 
   it('heartbeat declara adapters degradados y nunca dice sin novedades', () => {
@@ -78,8 +77,30 @@ describe('DigestScheduler', () => {
     const health = new HealthRegistry();
     health.connected('docker');
     const digest = new DigestScheduler(gw.client, state, 21, silentLog, () => now, health);
-    expect(digest.compose()).toContain('DEGRADADO pm2');
-    expect(digest.compose()).not.toContain('sin novedades');
+    expect(digest.compose()).toContain('Sin primera muestra: pm2');
+    health.disconnected('pm2','private-error-string');
+    expect(digest.compose()).toContain('Lectura fallida: pm2');
+    expect(digest.compose()).not.toContain('private-error-string');
+  });
+
+  it('muestra cobertura y corte de OCI sin confundir ausencia con tráfico cero', () => {
+    const {digest} = makeDigest(21, new Date('2026-11-30T21:00:00'));
+    const egress = {dayBytes:0,monthBytes:1073741824,through:'2026-12-01T02:00:00Z',
+      sampledAt:'2026-12-01T02:00:15Z',dayMinutes:1260,dayExpected:1260,monthMinutes:43009,monthExpected:43020};
+    const text = digest.compose({egress});
+    expect(text).toContain('21:00 Lima');
+    expect(text).toContain('Hoy: 0 B (cobertura completa)');
+    expect(text).toContain('Mes en curso: 1 GiB (parcial: faltan 11 min)');
+    expect(digest.compose({egress:{...egress,dayMinutes:0}})).toContain('Hoy: sin muestras');
+    expect(digest.compose({egressUnavailable:true})).toContain('no equivale a cero');
+    expect(digest.compose({egress,vps:null})).toContain('sin muestra reciente del host');
+    const vps = {bootId:'private-id',cpuPct:5,ioWaitPct:null,memoryAvailablePct:40,swapUsedBytes:0,
+      swapPagesPerSecond:0,temperatureC:null,clockSynchronized:true,filesystems:[],
+      services:{nginxActive:true,wireguardPresent:true,wireguardHandshakeAgeS:20}};
+    const partial = digest.compose({vps,egressUnavailable:true});
+    expect(partial).toContain('RAM disponible 40%');
+    expect(partial).toContain('último handshake hace 20 s');
+    expect(partial).not.toContain('private-id');
   });
 
   it('rotate: el envío cierra el periodo y resetea contadores', async () => {
